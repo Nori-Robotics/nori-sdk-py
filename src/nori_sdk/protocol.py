@@ -26,6 +26,7 @@ from .types import (
     DaemonStatus,
     ImuSample,
     LidarScan,
+    MapPose,
     NavigationStatus,
     Perception,
     PolicyStreamStatus,
@@ -50,6 +51,8 @@ INBOUND_KINDS = frozenset(
         "sensor_stream_status",
         "lidar_scan",
         "imu",
+        "navigation_map",
+        "map_pose",
         "perception",
         "error",
         "alert",
@@ -145,10 +148,20 @@ NavigationAction = Literal[
     "start",
     "cancel",
     "status",
+    # Capability `navigation_map`: the saved map image and waypoint edits by pose.
+    "get_map",
+    "remember_waypoint_at",
+    "move_waypoint",
+    "rename_waypoint",
+    # Capability `navigation_goal_pose`: a trip to a point on the saved map.
+    "start_pose",
 ]
 
 # The navigation actions that mutate stored destinations. Neither moves the robot.
 DESTRUCTIVE_NAVIGATION_ACTIONS = frozenset({"delete_waypoint"})
+
+# The navigation actions that MOVE THE ROBOT.
+MOVING_NAVIGATION_ACTIONS = frozenset({"start", "start_pose"})
 
 SensorStreamAction = Literal["configure", "status"]
 
@@ -296,10 +309,21 @@ def navigation(
     *,
     name: str | None = None,
     goal_id: str | None = None,
+    new_name: str | None = None,
+    x: float | None = None,
+    y: float | None = None,
+    yaw: float | None = None,
+    map_sha256: str | None = None,
+    expected_saved_at_unix: float | None = None,
 ) -> dict[str, Any]:
-    """One named-navigation request. `request_id` must be a UUID -- the gateway drops a
-    request whose id is not one, and remembers the reply so a retry of the same id replays it
-    instead of re-running the action."""
+    """One navigation request. `request_id` must be a UUID -- the gateway drops a request
+    whose id is not one, and remembers the reply so a retry of the same id replays it instead
+    of re-running the action.
+
+    `x`, `y` and `yaw` are metres and radians in the saved map's frame; `map_sha256` is the
+    fingerprint of the map they were placed on (the robot refuses a pose placed on a map that
+    is no longer active). `expected_saved_at_unix` makes an edit conditional on the waypoint
+    being unchanged since the caller last saw it."""
     frame: dict[str, Any] = {
         "type": "navigation",
         "request_id": request_id,
@@ -309,6 +333,18 @@ def navigation(
         frame["name"] = name
     if goal_id is not None:
         frame["goal_id"] = goal_id
+    if new_name is not None:
+        frame["new_name"] = new_name
+    if x is not None:
+        frame["x"] = float(x)
+    if y is not None:
+        frame["y"] = float(y)
+    if yaw is not None:
+        frame["yaw"] = float(yaw)
+    if map_sha256 is not None:
+        frame["map_sha256"] = map_sha256
+    if expected_saved_at_unix is not None:
+        frame["expected_saved_at_unix"] = float(expected_saved_at_unix)
     return frame
 
 
@@ -319,9 +355,11 @@ def sensor_stream(
     lidar_hz: float | None = None,
     imu_hz: float | None = None,
     lidar_max_points: int | None = None,
+    pose_hz: float | None = None,
 ) -> dict[str, Any]:
-    """Configure or query the opt-in LiDAR/IMU streams. Omitted settings keep their current
-    robot-side value; a rate of zero disables that feed."""
+    """Configure or query the opt-in LiDAR/IMU/map-pose streams. Omitted settings keep their
+    current robot-side value; a rate of zero disables that feed. `pose_hz` needs the
+    `navigation_map` capability."""
     frame: dict[str, Any] = {
         "type": "sensor_stream",
         "request_id": request_id,
@@ -333,6 +371,8 @@ def sensor_stream(
         frame["imu_hz"] = imu_hz
     if lidar_max_points is not None:
         frame["lidar_max_points"] = lidar_max_points
+    if pose_hz is not None:
+        frame["pose_hz"] = pose_hz
     return frame
 
 
@@ -371,6 +411,7 @@ Inbound = (
     | SensorStreamStatus
     | LidarScan
     | ImuSample
+    | MapPose
     | Perception
     | RobotError
 )
@@ -419,6 +460,8 @@ def decode(raw: str | bytes) -> tuple[str, Inbound | None, dict[str, Any]]:
         parsed = LidarScan.from_wire(obj)
     elif kind == "imu":
         parsed = ImuSample.from_wire(obj)
+    elif kind == "map_pose":
+        parsed = MapPose.from_wire(obj)
     elif kind == "perception":
         parsed = Perception.from_wire(obj)
     elif kind == "error":
@@ -432,6 +475,7 @@ __all__ = [
     "DESTRUCTIVE_NAVIGATION_ACTIONS",
     "DESTRUCTIVE_RECORD_VERBS",
     "INBOUND_KINDS",
+    "MOVING_NAVIGATION_ACTIONS",
     "OUTBOUND_KINDS",
     "POSE_FRAME",
     "Action",

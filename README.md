@@ -192,6 +192,34 @@ Four have sharp edges worth knowing before you use them:
 - **`RobotInfo.model` is advisory.** Branch on `descriptor` and `capabilities` so a model this
   SDK has never heard of still works.
 
+### The map, places by pose, and driving to a point
+
+On robots that advertise `navigation_map` and `navigation_goal_pose`:
+
+```python
+status = await robot.get_navigation_status()
+room = await robot.get_navigation_map(map_sha256=status.map_sha256)   # a NavigationMap
+print(room.width, room.height, room.resolution, room.value_at(1.0, 0.5) == MAP_FREE)
+
+for place in (await robot.list_waypoints()).waypoints or ():
+    print(place.name, place.x, place.y, place.yaw, place.source, place.verified)
+
+started = await robot.navigate_to_pose(1.0, 0.5, room.map_sha256)   # MOVES THE ROBOT
+if not started.ok:
+    raise SystemExit(started.error)
+print("going to", started.goal_pose, "moved clear of an obstacle" if started.adjusted else "")
+print((await robot.await_navigation(started.goal_id)).state)
+```
+
+`get_navigation_map()` · `remember_waypoint_at()` · `move_waypoint()` · `rename_waypoint()` ·
+`navigate_to_pose()` · `configure_sensor_streams(pose_hz=)` · the `navigation_map` and
+`map_pose` properties. Poses are metres and radians in the saved map's frame: x to the
+right and y up on the image, yaw counter-clockwise from +x. The robot checks every pose
+against its map and keeps it, moves it up to 0.30 m to stay clear, or refuses it; the reply
+carries the pose it used. A start from the session that owns a running trip replaces that
+trip. `yaw` and every `timeout` are keyword-only. See `CHANGELOG.md` (1.2.0) for the
+full contract, including three behaviour changes.
+
 ### Frame vocabulary — `nori_sdk.protocol`
 
 Builders (`control_jog`, `control_action`, `control_leader`, `control_reset`, `command`,
@@ -217,6 +245,8 @@ task-space verbs (`x`/`y`/`z`/`pitch`/`yaw` — `shoulder_pan` is the deprecated
 
 `mock_session()` · `MockRobot` · `LoopbackSignaling` · `loopback_pair`, plus
 `WATCHDOG_PROFILES`, `JOG_SCALE` and `DEFAULT_DESCRIPTOR` for tests that need the numbers.
+`nori_sdk.mock.sim_map` is the double's saved map: a 4 m x 3 m room with walls, a cabinet
+and an unseen corner, the same room as the TypeScript SDK's mock.
 
 ### Auth — `nori_sdk.auth`
 
@@ -356,6 +386,9 @@ Not yet verified against hardware:
   refusing a start and cancelling an active goal — is verified only in the gateway's own
   off-Pi tests. Treat `navigate_to_waypoint()` as unproven on hardware until that changes,
   and keep a physical E-stop within reach.
+- **The map, places by pose and `navigate_to_pose()` (1.2.0).** The same standing:
+  conformance-validated and exercised against `MockRobot`, whose room and placement rule
+  mirror the robot's, but never run against a robot through this SDK.
 
 Planned next (committed direction, no dates):
 

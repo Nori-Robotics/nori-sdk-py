@@ -300,8 +300,78 @@ def test_no_invented_navigation_actions():
 
 
 def test_every_navigation_action_the_spec_allows_builds_a_valid_frame():
+    sha = "7f" * 32
+    pose = {"x": 1.0, "y": -2.0, "yaw": 0.5, "map_sha256": sha}
+    # What each action needs beyond a name and a goal id. An action the spec gains later
+    # falls through to the bare frame and fails here if it needs more.
+    extra = {
+        "remember_waypoint_at": pose,
+        "move_waypoint": {**pose, "expected_saved_at_unix": 5.0},
+        "rename_waypoint": {"new_name": "Charger", "map_sha256": sha},
+        "start_pose": pose,
+        "delete_waypoint": {"expected_saved_at_unix": 5.0},
+    }
     for action in sorted(load_schema("navigation")["properties"]["action"]["enum"]):
-        assert_valid(protocol.navigation(action, REQUEST_ID, name="Dock", goal_id=GOAL_ID))
+        assert_valid(
+            protocol.navigation(
+                action, REQUEST_ID, name="Dock", goal_id=GOAL_ID, **extra.get(action, {})
+            )
+        )
+    # A trip to a point needs no heading.
+    assert_valid(
+        protocol.navigation(
+            "start_pose", REQUEST_ID, goal_id=GOAL_ID, x=1.0, y=2.0, map_sha256=sha
+        )
+    )
+
+
+def test_the_actions_that_move_the_robot_are_the_two_starts():
+    assert protocol.MOVING_NAVIGATION_ACTIONS == {"start", "start_pose"}
+    assert protocol.MOVING_NAVIGATION_ACTIONS <= set(
+        load_schema("navigation")["properties"]["action"]["enum"]
+    )
+
+
+def test_every_frame_the_mock_sends_for_the_map_verbs_matches_the_spec():
+    """The double is only useful if what it sends is what a robot may send."""
+    from nori_sdk.mock import MockRobot
+
+    robot = MockRobot()
+    sha = "a" * 64
+    requests = [
+        {"action": "get_map"},
+        {"action": "remember_waypoint_at", "name": "Sofa", "x": 0.0, "y": 0.0, "yaw": 0.5,
+         "map_sha256": sha},
+        {"action": "remember_waypoint_at", "name": "Wall", "x": -0.8, "y": 0.0, "yaw": 0.0,
+         "map_sha256": sha},                                     # adjusted
+        {"action": "move_waypoint", "name": "Sofa", "x": 0.5, "y": 0.2, "yaw": 0.0,
+         "map_sha256": sha},
+        {"action": "rename_waypoint", "name": "Sofa", "new_name": "Couch", "map_sha256": sha},
+        {"action": "list_waypoints"},
+        {"action": "start_pose", "x": 1.5, "y": 0.0, "map_sha256": sha, "goal_id": GOAL_ID},
+        {"action": "start", "name": "Couch", "goal_id": REQUEST_ID},      # replaces it
+        {"action": "start_pose", "x": 1.05, "y": 1.0, "map_sha256": sha,
+         "goal_id": GOAL_ID},                                    # refused
+    ]
+    sent: list[str] = []
+    for index, request in enumerate(requests):
+        sent += robot.handle({
+            "type": "navigation",
+            "request_id": f"2776adbf-44d1-4887-bcf0-a175ae186d{index:02d}",
+            **request,
+        })
+    sent += robot.handle({
+        "type": "sensor_stream", "request_id": REQUEST_ID, "action": "configure",
+        "pose_hz": 5,
+    })
+    for _ in range(20):
+        robot.step(0.1)
+        sent += robot.drain_events()
+    frames = [json.loads(raw) for raw in sent]
+    kinds = {frame["type"] for frame in frames}
+    assert {"navigation_map", "navigation_status", "sensor_stream_status", "map_pose"} <= kinds
+    for frame in frames:
+        assert_valid(frame)
 
 
 def test_the_destructive_navigation_action_set_is_what_deletes_a_waypoint():
@@ -341,6 +411,10 @@ def test_the_sdk_rate_bounds_are_exactly_the_spec_bounds():
         props["lidar_max_points"]["minimum"],
         props["lidar_max_points"]["maximum"],
     ) == (teleop.LIDAR_MIN_POINTS, teleop.LIDAR_MAX_POINTS)
+    assert (props["pose_hz"]["minimum"], props["pose_hz"]["maximum"]) == (
+        0,
+        teleop.POSE_MAX_HZ,
+    )
 
 
 def test_navigation_terminal_states_match_the_spec():
@@ -349,7 +423,7 @@ def test_navigation_terminal_states_match_the_spec():
     states = set(load_schema("navigation_status")["properties"]["state"]["enum"])
     assert TERMINAL_NAVIGATION_STATES <= states
     progress = states - TERMINAL_NAVIGATION_STATES
-    assert progress == {"idle", "starting", "navigating", "canceling"}
+    assert progress == {"idle", "preparing", "starting", "navigating", "canceling"}
 
 
 def test_every_navigation_status_field_in_the_spec_is_modelled():

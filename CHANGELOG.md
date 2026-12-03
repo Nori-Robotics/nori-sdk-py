@@ -3,7 +3,65 @@
 Newest first. This package targets **nori-protocol v1** — see the Status section of
 `README.md` for what is and isn't hardware-verified.
 
-## 1.1.0 — unreleased
+## 1.2.0 — unreleased
+
+Additive, with three behaviour changes listed at the end. Targets **nori-protocol v1**
+still: the new frames are additive to the spec and carry no version bump.
+
+### The saved map, places by pose, and driving to a point
+
+Gated on the robot advertising `navigation_map` (the map, waypoint poses and edits, the
+map-pose stream) and `navigation_goal_pose` (a trip to a point).
+
+- `get_navigation_map()` returns a `NavigationMap`: the robot's saved map as a three-valued
+  PNG (`MAP_OCCUPIED`, `MAP_FREE`, `MAP_UNKNOWN`) with its size, resolution and origin.
+  `to_pixel()` / `to_map()` convert between map metres and image pixels for drawing;
+  `to_cell()`, `contains()` and `value_at()` answer "which cell is this point in" by the
+  robot's own rule (a point on a grid line belongs to the cell above and to the right);
+  `rows()` reads the image with the standard library alone, any PNG scanline filter, and
+  never inflates more than the declared size needs. The last map is cached by fingerprint.
+  Its options are keyword-only: `map_sha256`, `timeout` (the whole fetch, 60 s) and
+  `idle_timeout` (silence before asking once more, 5 s).
+- `list_waypoints()` now carries each place's `x`, `y`, `yaw`, `source` and `verified`.
+  `remember_waypoint_at()`, `move_waypoint()` and `rename_waypoint()` edit places by pose;
+  those two and `delete_waypoint()` take `expected_saved_at_unix`, so an edit made from a
+  stale view is refused.
+- `navigate_to_pose(x, y, map_sha256, *, yaw=None)` **moves the robot** to a point on the
+  map. It is the same trip as `navigate_to_waypoint()` in every other respect. `yaw` and
+  `timeout` are keyword-only on every new verb, so a timeout can never be sent as a heading.
+- `configure_sensor_streams(pose_hz=...)` turns on `map_pose` frames (`MapPose`, the
+  `map_pose` property): the robot's pose on its saved map, only while it is localized there.
+- `NavigationStatus` gains `goal_pose`, the stored `waypoint` on edit replies, `adjusted`,
+  and the `preparing` state. Its `map_sha256` is the robot's ACTIVE map on every status.
+- `RobotUnreachable` gains `goal_id`: when a start's reply is lost, it is the goal to
+  cancel or await.
+
+The robot decides what a pose is worth: it checks every pose against its saved map and
+keeps it, moves it up to 0.30 m to stay clear of obstacles (`ok` stays true, `adjusted` is
+true, and the reply carries the pose it used), or refuses it, including any pose in an area
+the map marks as a hazard. A pose placed on a map that is no longer active is refused, which
+is why every pose travels with a `map_sha256`. What the robot would refuse outright (a value
+that is not a finite number, a point beyond the protocol's bounds, a malformed fingerprint)
+raises here before anything is sent.
+
+A map the robot refuses raises `TeleopError` with the robot's reason; a transfer that does
+not complete raises `RobotUnreachable`, never returning a partial map.
+
+### Behaviour changes
+
+- **A second start replaces your running trip.** A start from the session that owns a
+  running trip used to be refused with "navigation is active". It now replaces the trip:
+  the old goal ends `canceled` with `error == "replaced by a new goal"`. The robot can
+  refuse the replacement ("try again in a moment") while the earlier trip is still starting
+  or being canceled. Another session's trip is still never replaced.
+- **`await_navigation()` waits 300 s by default, not 120 s**, because a robot whose
+  navigation was not running can spend one to three minutes getting ready (`preparing`)
+  before it moves. It also answers at once for any of the last 32 goals that finished,
+  including one that was replaced before it was awaited.
+- **`navigate_to_waypoint()` waits 10 s for its acknowledgement by default, not 5 s**:
+  stopping the trip it replaces can take the robot several seconds.
+
+## 1.1.0 — 2026-08-31
 
 Additive: thirteen new methods and nine new exports, nothing removed or changed. Targets
 **nori-protocol v1** still — the navigation and sensor frames are additive to the spec and
@@ -15,7 +73,7 @@ carry no version bump.
 `cancel_navigation()`, `get_navigation_status()`, `await_navigation()` and the
 `navigation_status` property, gated on the robot advertising `named_navigation`.
 
-The API takes names, never coordinates: the robot owns localization, active-map matching,
+These verbs take names: the robot owns localization, active-map matching,
 motion safety and the single-goal rule. A refusal (`ok=False` — "waypoint not found",
 "navigation is active", "software E-stop is active") is RETURNED for the caller to inspect,
 matching `policy_stream()` rather than `record()`.

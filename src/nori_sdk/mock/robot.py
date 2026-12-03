@@ -7,6 +7,7 @@ this exists to catch client regressions, not to define new semantics.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import time
@@ -16,6 +17,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..version import NORI_PROTOCOL_VERSION
+from . import sim_map
 
 # A small two-arm robot with L2-SHAPED arms (5 DOF a side). The descriptor a client sees
 # drives everything it can do, so tests using this are testing descriptor-driven behaviour
@@ -149,7 +151,7 @@ class MockRobot:
         self.capabilities = (
             [
                 "task_jog", "pose_targets", "record", "named_navigation",
-                "sensor_streams",
+                "sensor_streams", "navigation_map", "navigation_goal_pose",
             ]
             if capabilities is None
             else list(capabilities)
@@ -192,6 +194,12 @@ class MockRobot:
         self._navigation_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._navigation_events: list[str] = []
         self._navigation_map_sha = "a" * 64
+        self._navigation_maps_sent: set[str] = set()
+        self._navigation_goal_pose: dict[str, float] | None = None
+        # Where the mock stands on its saved map (mock/sim_map.py).
+        self._navigation_pose = {"x": 0.0, "y": 0.0, "yaw": 0.0}
+        self._sensor_pose_hz = 0.0
+        self._sensor_last_pose = -1.0
         self._sensor_lidar_hz = 0.0
         self._sensor_imu_hz = 0.0
         self._sensor_lidar_max_points = 360
@@ -238,30 +246,62 @@ class MockRobot:
                 "state": "canceled",
                 "active": False,
                 "goal_id": self._navigation_active["goal_id"],
-                "name": self._navigation_active["name"],
+                **(
+                    {"name": self._navigation_active["name"]}
+                    if self._navigation_active["name"] else {}
+                ),
                 "error": "software E-stop activated",
             }))
             self._navigation_active = None
         if self._navigation_active is not None:
-            elapsed = self._elapsed - float(
-                self._navigation_active["started_at"]
-            )
-            remaining = max(0.0, 1.5 - elapsed)
+            active = self._navigation_active
+            remaining = max(0.0, 1.5 - (self._elapsed - float(active["started_at"])))
+            progress = 1.0 - remaining / 1.5
+            start, goal = active["from"], active["goal"]
+            span = math.hypot(goal["x"] - start["x"], goal["y"] - start["y"])
             frame = {
                 "type": "navigation_status",
                 "ok": True,
                 "state": "succeeded" if remaining == 0.0 else "navigating",
                 "active": remaining > 0.0,
-                "goal_id": self._navigation_active["goal_id"],
-                "name": self._navigation_active["name"],
+                "goal_id": active["goal_id"],
+                "goal_pose": dict(goal),
                 "map_sha256": self._navigation_map_sha,
-                "distance_remaining_m": remaining * 0.4,
+                "distance_remaining_m": span * (1.0 - progress),
                 "estimated_time_remaining_s": remaining,
                 "number_of_recoveries": 0,
             }
-            self._navigation_events.append(self._emit(frame))
+            if active["name"]:
+                frame["name"] = active["name"]
             if remaining == 0.0:
+                self._navigation_pose = dict(goal)
+                reached = self._navigation_waypoints.get(str(active["name"]).casefold())
+                if reached is not None:
+                    reached["verified"] = True
                 self._navigation_active = None
+            else:
+                self._navigation_pose = {
+                    "x": start["x"] + (goal["x"] - start["x"]) * progress,
+                    "y": start["y"] + (goal["y"] - start["y"]) * progress,
+                    "yaw": (
+                        math.atan2(goal["y"] - start["y"], goal["x"] - start["x"])
+                        if span > 0.01 else goal["yaw"]
+                    ),
+                }
+            self._navigation_events.append(self._emit(frame))
+
+        if self._sensor_pose_hz > 0 and (
+            self._sensor_last_pose < 0
+            or self._elapsed - self._sensor_last_pose >= 1.0 / self._sensor_pose_hz
+        ):
+            self._sensor_last_pose = self._elapsed
+            sec = int(self._elapsed)
+            self._navigation_events.append(self._emit({
+                "type": "map_pose",
+                "stamp": {"sec": sec, "nanosec": int((self._elapsed - sec) * 1e9)},
+                "map_sha256": self._navigation_map_sha,
+                **self._navigation_pose,
+            }))
 
         if (
             self._sensor_lidar_hz > 0
@@ -609,8 +649,7 @@ class MockRobot:
         if kind == "navigation":
             if "named_navigation" not in self.capabilities:
                 return []
-            reply = self._navigation(message)
-            return [] if reply is None else [self._emit(reply)]
+            return [self._emit(reply) for reply in self._navigation(message)]
         if kind == "sensor_stream":
             if "sensor_streams" not in self.capabilities:
                 return []
@@ -654,120 +693,350 @@ class MockRobot:
         while len(cache) > self.REQUEST_HISTORY:
             cache.popitem(last=False)
 
-    def _navigation(self, message: dict[str, Any]) -> dict[str, Any] | None:
+    # The gateway sends the map 640 base64 characters a frame. The mock's room is tiny, so
+    # it uses a smaller slice to make a client rebuild it from several chunks, as a real map
+    # always is.
+    MAP_CHUNK = 64
+    PLACE_CLEARANCE_M = 0.3
+    PLACE_SNAP_M = 0.3
+
+    @staticmethod
+    def _map_cell(x: float, y: float) -> tuple[int, int]:
+        return (
+            math.floor((x - sim_map.ORIGIN_X) / sim_map.RESOLUTION),
+            sim_map.HEIGHT - 1 - math.floor((y - sim_map.ORIGIN_Y) / sim_map.RESOLUTION),
+        )
+
+    @classmethod
+    def _map_clearance(cls, column: int, row: int) -> float:
+        """Metres from a cell's centre to the nearest occupied cell's edge, as the robot's
+        place_label measures it."""
+        reach = math.ceil(cls.PLACE_CLEARANCE_M / sim_map.RESOLUTION) + 1
+        nearest = math.inf
+        for dr in range(-reach, reach + 1):
+            for dc in range(-reach, reach + 1):
+                if sim_map.cell(column + dc, row + dr) == 0:
+                    nearest = min(
+                        nearest, max(0.0, math.hypot(dc, dr) - 0.5) * sim_map.RESOLUTION
+                    )
+        return nearest
+
+    def _place_pose(self, x: float, y: float) -> tuple[float, float, str] | str:
+        """The robot's placement rule: keep a pose on a free cell with 0.30 m clearance,
+        else move it to the nearest such cell within 0.30 m, else refuse (a str)."""
+        column, row = self._map_cell(x, y)
+        if not (0 <= column < sim_map.WIDTH and 0 <= row < sim_map.HEIGHT):
+            return "that point is outside the map"
+
+        def fits(c: int, r: int) -> bool:
+            return (
+                sim_map.cell(c, r) == 255
+                and self._map_clearance(c, r) >= self.PLACE_CLEARANCE_M
+            )
+
+        if fits(column, row):
+            return x, y, ""
+        cells = math.ceil(self.PLACE_SNAP_M / sim_map.RESOLUTION)
+        best: tuple[float, float, float] | None = None
+        for dr in range(-cells, cells + 1):
+            for dc in range(-cells, cells + 1):
+                c, r = column + dc, row + dr
+                if not fits(c, r):
+                    continue
+                cx = sim_map.ORIGIN_X + (c + 0.5) * sim_map.RESOLUTION
+                cy = sim_map.ORIGIN_Y + (sim_map.HEIGHT - 1 - r + 0.5) * sim_map.RESOLUTION
+                moved = math.hypot(cx - x, cy - y)
+                if moved <= self.PLACE_SNAP_M and (best is None or moved < best[0]):
+                    best = (moved, cx, cy)
+        if best is None:
+            return (
+                "that point is too close to an obstacle or outside the mapped area; "
+                "pick a spot in open space"
+            )
+        return best[1], best[2], f"adjusted: moved {best[0]:.2f} m to keep clear of obstacles"
+
+    @staticmethod
+    def _waypoint_frame(waypoint: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: waypoint[key]
+            for key in ("name", "saved_at_unix", "x", "y", "yaw", "source", "verified")
+        }
+
+    def _map_frames(self, request_id: str) -> list[dict[str, Any]]:
+        text = sim_map.PNG_BASE64
+        total = math.ceil(len(text) / self.MAP_CHUNK)
+        frames: list[dict[str, Any]] = []
+        for index in range(total):
+            frame: dict[str, Any] = {
+                "type": "navigation_map",
+                "request_id": request_id,
+                "map_sha256": self._navigation_map_sha,
+                "i": index,
+                "n": total,
+                "data": text[index * self.MAP_CHUNK : (index + 1) * self.MAP_CHUNK],
+            }
+            if index == 0:
+                frame.update(
+                    format="png",
+                    bytes=len(base64.b64decode(text)),
+                    width=sim_map.WIDTH,
+                    height=sim_map.HEIGHT,
+                    resolution=sim_map.RESOLUTION,
+                    origin={"x": sim_map.ORIGIN_X, "y": sim_map.ORIGIN_Y},
+                )
+            frames.append(frame)
+        return frames
+
+    @staticmethod
+    def _wire_number(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if math.isfinite(value) else None
+
+    def _navigation(self, message: dict[str, Any]) -> list[dict[str, Any]]:
         request_id = message.get("request_id")
         if not self._is_uuid(request_id):
-            return None  # dropped with no reply, exactly as the gateway drops it
+            return []  # dropped with no reply, exactly as the gateway drops it
         assert isinstance(request_id, str)
         cached = self._navigation_cache.get(request_id)
         if cached is not None:
-            return dict(cached)
-        base: dict[str, Any] = {
-            "type": "navigation_status",
-            "request_id": request_id,
-            "ok": True,
-            "state": "navigating" if self._navigation_active else "idle",
-            "active": self._navigation_active is not None,
-            "map_sha256": self._navigation_map_sha,
-        }
-        if self._navigation_active:
-            base.update(
-                goal_id=self._navigation_active["goal_id"],
-                name=self._navigation_active["name"],
-            )
+            return [dict(cached)]
+        if request_id in self._navigation_maps_sent:
+            return []  # a map is answered once per request id
+
+        def status() -> dict[str, Any]:
+            frame: dict[str, Any] = {
+                "type": "navigation_status",
+                "request_id": request_id,
+                "ok": True,
+                "state": "navigating" if self._navigation_active else "idle",
+                "active": self._navigation_active is not None,
+                "map_sha256": self._navigation_map_sha,
+            }
+            if self._navigation_active:
+                frame["goal_id"] = self._navigation_active["goal_id"]
+                if self._navigation_active["name"]:
+                    frame["name"] = self._navigation_active["name"]
+            if self._navigation_goal_pose is not None:
+                frame["goal_pose"] = dict(self._navigation_goal_pose)
+            return frame
+
+        def refuse(error: str, **more: Any) -> dict[str, Any]:
+            return {**status(), "ok": False, "error": error, **more}
+
         action = message.get("action")
-        if action == "list_waypoints":
-            base["waypoints"] = [
-                {
-                    "name": waypoint["name"],
-                    "saved_at_unix": waypoint["saved_at_unix"],
+        name = " ".join(str(message.get("name", "")).split())
+        key = name.casefold()
+        expected = self._wire_number(message.get("expected_saved_at_unix"))
+        stale_map = (
+            "" if message.get("map_sha256") == self._navigation_map_sha
+            else "the robot's map has changed since this was placed; load the map again"
+        )
+        heading_there = bool(
+            name and self._navigation_active
+            and str(self._navigation_active["name"]).casefold() == key
+        )
+
+        def changed(waypoint: dict[str, Any]) -> str:
+            if expected is not None and waypoint["saved_at_unix"] != expected:
+                return (
+                    f"{waypoint['name']!r} was changed by someone else; reload the "
+                    "places and try again"
+                )
+            return ""
+
+        extra: list[dict[str, Any]] = []
+
+        def begin(
+            goal_id: str, goal_name: str, goal: dict[str, float], note: str = ""
+        ) -> dict[str, Any]:
+            # One client owns every trip here, so a new start replaces a running one, as
+            # the robot does for the trip's owner: the old goal ends "canceled".
+            old = self._navigation_active
+            if old is not None:
+                ended: dict[str, Any] = {
+                    "type": "navigation_status", "ok": True, "state": "canceled",
+                    "active": False, "goal_id": old["goal_id"],
+                    "map_sha256": self._navigation_map_sha,
+                    "error": "replaced by a new goal",
                 }
+                if old["name"]:
+                    ended["name"] = old["name"]
+                extra.append(ended)
+            self._navigation_active = {
+                "goal_id": goal_id, "name": goal_name, "started_at": self._elapsed,
+                "from": dict(self._navigation_pose), "goal": dict(goal),
+            }
+            self._navigation_goal_pose = dict(goal)
+            reply = {**status(), "state": "navigating", "active": True, "goal_id": goal_id}
+            if note:
+                reply["error"] = note
+            return reply
+
+        map_verb = action in (
+            "get_map", "remember_waypoint_at", "move_waypoint", "rename_waypoint"
+        )
+        if (map_verb and "navigation_map" not in self.capabilities) or (
+            action == "start_pose" and "navigation_goal_pose" not in self.capabilities
+        ):
+            base = refuse(f"unknown navigation action {action!r}")
+        elif action == "get_map":
+            self._navigation_maps_sent.add(request_id)
+            return self._map_frames(request_id)
+        elif action == "list_waypoints":
+            base = status()
+            base["waypoints"] = [
+                self._waypoint_frame(waypoint)
                 for waypoint in sorted(
                     self._navigation_waypoints.values(),
                     key=lambda item: str(item["name"]).casefold(),
                 )
             ]
         elif action == "remember_waypoint":
-            name = " ".join(str(message.get("name", "")).split())
             if not name or self._navigation_active:
-                base.update(
-                    ok=False,
-                    error=(
-                        "waypoint name must not be empty"
-                        if not name else "navigation is active"
-                    ),
+                base = refuse(
+                    "waypoint name must not be empty" if not name else "navigation is active"
                 )
             else:
-                key = name.casefold()
                 replaced = key in self._navigation_waypoints
                 self._navigation_waypoints[key] = {
-                    "name": name,
-                    "saved_at_unix": self._elapsed,
+                    "name": name, "saved_at_unix": self._elapsed,
+                    **self._navigation_pose, "source": "driven", "verified": True,
                 }
-                base.update(name=name, replaced=replaced)
-        elif action == "delete_waypoint":
-            name = " ".join(str(message.get("name", "")).split())
-            deleted = (
-                not self._navigation_active
-                and self._navigation_waypoints.pop(name.casefold(), None)
-                is not None
-            )
-            base.update(ok=deleted, name=name, deleted=deleted)
-            if not deleted:
-                base["error"] = (
-                    "navigation is active"
-                    if self._navigation_active else "waypoint not found"
-                )
-        elif action == "start":
-            name = " ".join(str(message.get("name", "")).split())
-            goal_id = str(message.get("goal_id", ""))
-            waypoint = self._navigation_waypoints.get(name.casefold())
-            if self.estopped:
-                # The robot refuses the goal outright while the software E-stop is latched
-                # (nori_navigation manager_node: it will not even submit to Nav2). A double
-                # that started driving here would let a client "verify" a path the robot
-                # never takes.
-                base.update(
-                    ok=False, state="unavailable", error="software E-stop is active"
-                )
-            elif waypoint is None or self._navigation_active or not goal_id:
-                base.update(
-                    ok=False,
-                    error=(
-                        "waypoint not found" if waypoint is None
-                        else "navigation is active" if self._navigation_active
-                        else "goal_id missing"
-                    ),
-                )
+                base = {**status(), "name": name, "replaced": replaced}
+        elif action in ("remember_waypoint_at", "move_waypoint"):
+            existing = self._navigation_waypoints.get(key)
+            x, y = self._wire_number(message.get("x")), self._wire_number(message.get("y"))
+            yaw = self._wire_number(message.get("yaw"))
+            placed = self._place_pose(x, y) if x is not None and y is not None else None
+            if not name:
+                problem = "waypoint name must not be empty"
+            elif placed is None or yaw is None:
+                problem = f"navigation {action} requires numeric x, y and yaw"
+            elif stale_map:
+                problem = stale_map
+            elif heading_there:
+                problem = "the robot is on its way to that place; wait or cancel"
+            elif action == "move_waypoint" and existing is None:
+                problem = f"no place named {name!r} exists on the active map"
+            elif action == "move_waypoint" and existing is not None and changed(existing):
+                problem = changed(existing)
+            elif isinstance(placed, str):
+                problem = placed
             else:
-                self._navigation_active = {
-                    "goal_id": goal_id,
-                    "name": waypoint["name"],
-                    "started_at": self._elapsed,
+                problem = ""
+            if problem or placed is None or isinstance(placed, str) or yaw is None:
+                base = refuse(problem, name=name)
+            else:
+                waypoint = {
+                    "name": existing["name"] if action == "move_waypoint" and existing else name,
+                    "saved_at_unix": self._elapsed, "x": placed[0], "y": placed[1],
+                    "yaw": yaw, "source": "placed", "verified": False,
                 }
-                base.update(
-                    state="navigating",
-                    active=True,
-                    goal_id=goal_id,
-                    name=waypoint["name"],
+                self._navigation_waypoints[key] = waypoint
+                base = {
+                    **status(), "name": waypoint["name"],
+                    "waypoint": self._waypoint_frame(waypoint),
+                }
+                if action == "remember_waypoint_at":
+                    base["replaced"] = existing is not None
+                if placed[2]:
+                    base["error"] = placed[2]
+        elif action == "rename_waypoint":
+            existing = self._navigation_waypoints.get(key)
+            new_name = " ".join(str(message.get("new_name", "")).split())
+            new_key = new_name.casefold()
+            clash = self._navigation_waypoints.get(new_key) if new_key != key else None
+            if not new_name:
+                problem = "waypoint name must not be empty"
+            elif stale_map:
+                problem = stale_map
+            elif heading_there:
+                problem = "the robot is on its way to that place; wait or cancel"
+            elif existing is None:
+                problem = f"no place named {name!r} exists on the active map"
+            elif changed(existing):
+                problem = changed(existing)
+            elif clash is not None:
+                problem = f"a place named {clash['name']!r} already exists on this map"
+            else:
+                problem = ""
+            if problem or existing is None:
+                base = refuse(problem, name=name)
+            else:
+                renamed = {**existing, "name": new_name, "saved_at_unix": self._elapsed}
+                del self._navigation_waypoints[key]
+                self._navigation_waypoints[new_key] = renamed
+                base = {
+                    **status(), "name": existing["name"],
+                    "waypoint": self._waypoint_frame(renamed),
+                }
+        elif action == "delete_waypoint":
+            existing = self._navigation_waypoints.get(key)
+            if self._navigation_active:
+                problem = "navigation is active"
+            elif existing is None:
+                problem = "waypoint not found"
+            else:
+                problem = changed(existing)
+            deleted = not problem
+            if deleted:
+                del self._navigation_waypoints[key]
+            base = {**status(), "ok": deleted, "name": name, "deleted": deleted}
+            if not deleted:
+                base["error"] = problem
+        elif action in ("start", "start_pose") and self.estopped:
+            # The robot refuses the goal outright while the software E-stop is latched
+            # (nori_navigation manager_node: it will not even submit to Nav2). A double
+            # that started driving here would let a client "verify" a path the robot
+            # never takes.
+            base = refuse("software E-stop is active", state="unavailable")
+        elif action == "start":
+            goal_id = str(message.get("goal_id", ""))
+            target = self._navigation_waypoints.get(key)
+            if target is None or not goal_id:
+                base = refuse("waypoint not found" if target is None else "goal_id missing")
+            else:
+                base = begin(
+                    goal_id, str(target["name"]),
+                    {"x": target["x"], "y": target["y"], "yaw": target["yaw"]},
                 )
+                base["name"] = target["name"]
+        elif action == "start_pose":
+            goal_id = str(message.get("goal_id", ""))
+            x, y = self._wire_number(message.get("x")), self._wire_number(message.get("y"))
+            placed = self._place_pose(x, y) if x is not None and y is not None else None
+            if not goal_id:
+                base = refuse("navigation start_pose requires a UUID goal_id")
+            elif placed is None:
+                base = refuse("navigation start_pose requires numeric x and y")
+            elif stale_map:
+                base = refuse(stale_map)
+            elif isinstance(placed, str):
+                base = refuse(placed)
+            else:
+                yaw = self._wire_number(message.get("yaw"))
+                if yaw is None:
+                    # No heading asked for: end facing the way the robot travelled.
+                    yaw = math.atan2(
+                        placed[1] - self._navigation_pose["y"],
+                        placed[0] - self._navigation_pose["x"],
+                    )
+                base = begin(goal_id, "", {"x": placed[0], "y": placed[1], "yaw": yaw}, placed[2])
         elif action == "cancel":
             goal_id = str(message.get("goal_id", ""))
             active = self._navigation_active
             if active and (not goal_id or goal_id == active["goal_id"]):
-                base.update(
-                    state="canceled",
-                    active=False,
-                    goal_id=active["goal_id"],
-                    name=active["name"],
-                )
+                base = {**status(), "state": "canceled", "active": False}
                 self._navigation_active = None
             else:
-                base.update(ok=False, error="navigation goal_id does not match")
+                base = refuse("navigation goal_id does not match")
         elif action != "status":
-            base.update(ok=False, error=f"unknown navigation action {action!r}")
+            base = refuse(f"unknown navigation action {action!r}")
+        else:
+            base = status()
         self._remember(self._navigation_cache, request_id, base)
-        return base
+        return [*extra, base]
 
     def _sensor_status(
         self, request_id: str, *, ok: bool = True, error: str = ""
@@ -782,6 +1051,9 @@ class MockRobot:
             "lidar_available": True,
             "imu_available": True,
         }
+        if "navigation_map" in self.capabilities:
+            result["pose_hz"] = self._sensor_pose_hz
+            result["pose_available"] = self._sensor_pose_hz > 0
         if error:
             result["error"] = error
         return result
@@ -803,7 +1075,12 @@ class MockRobot:
             lidar_hz = message.get("lidar_hz")
             imu_hz = message.get("imu_hz")
             points = message.get("lidar_max_points")
-            if lidar_hz is not None and not 0.0 <= float(lidar_hz) <= 10.0:
+            pose_hz = message.get("pose_hz")
+            if pose_hz is not None and "navigation_map" not in self.capabilities:
+                pose_hz = None  # an older robot ignores a setting it has never heard of
+            if pose_hz is not None and not 0.0 <= float(pose_hz) <= 5.0:
+                error = "pose_hz must be between 0 and 5"
+            elif lidar_hz is not None and not 0.0 <= float(lidar_hz) <= 10.0:
                 error = "lidar_hz must be between 0 and 10"
             elif imu_hz is not None and not 0.0 <= float(imu_hz) <= 50.0:
                 error = "imu_hz must be between 0 and 50"
@@ -818,6 +1095,8 @@ class MockRobot:
                     self._sensor_imu_hz = float(imu_hz)
                 if points is not None:
                     self._sensor_lidar_max_points = int(points)
+                if pose_hz is not None:
+                    self._sensor_pose_hz = float(pose_hz)
                 result = self._sensor_status(request_id)
         elif action == "status":
             result = self._sensor_status(request_id)

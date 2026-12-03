@@ -34,6 +34,8 @@ EXPECTED_TOP_LEVEL = {
     # wire types: named navigation + opt-in LiDAR/IMU streams
     "ImuSample", "LidarScan", "NavigationState", "NavigationStatus", "RosStamp",
     "SensorStreamStatus", "WaypointSummary",
+    # wire types: the saved map, poses on it, and its three pixel values
+    "MAP_FREE", "MAP_OCCUPIED", "MAP_UNKNOWN", "MapPoint", "MapPose", "NavigationMap",
     # session
     "RemoteTeleop", "RobotUnreachable", "TeleopError",
     # signaling
