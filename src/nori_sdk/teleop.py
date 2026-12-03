@@ -34,13 +34,17 @@ that stops IS a stop command — see jog() and stream_jog().
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import importlib.util
 import logging
+import math
+import numbers
 import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Iterable
+from decimal import Decimal
 from typing import Any, Self, TypeVar
 
 from . import protocol, webrtc_compat
@@ -61,6 +65,8 @@ from .types import (
     DaemonStatus,
     ImuSample,
     LidarScan,
+    MapPose,
+    NavigationMap,
     NavigationStatus,
     Perception,
     PolicyStreamStatus,
@@ -94,6 +100,26 @@ LIDAR_MAX_HZ = 10.0
 IMU_MAX_HZ = 50.0
 LIDAR_MIN_POINTS = 16
 LIDAR_MAX_POINTS = 1440
+POSE_MAX_HZ = 5.0
+
+# get_navigation_map(): how long the link may stay silent mid-transfer before the map is
+# asked for again, and how many times it is asked for in all.
+_MAP_IDLE_S = 5.0
+_MAP_TOTAL_S = 60.0
+# The spec's bounds on a map transfer (schema/session/navigation_map.json).
+_MAP_MAX_CHUNKS = 4096
+_MAP_MAX_CHUNK_CHARS = 640
+_MAP_MAX_SIDE = 8192
+# Pose bounds a navigation request may carry (schema/session/navigation.json).
+_POSE_LIMIT_M = 10_000.0
+# A start can wait on the robot stopping the trip it replaces, the Nav2 action server and
+# the goal itself (up to 2 s each) before it is acknowledged.
+START_TIMEOUT_S = 10.0
+# Getting ready (starting navigation, finding itself on the map) can take the robot one to
+# three minutes before a trip even begins to move.
+AWAIT_NAVIGATION_S = 300.0
+# How many finished goals await_navigation() can still answer for after the fact.
+FINISHED_GOALS = 32
 
 # How many per-action verdicts to remember for action_status(). Bounds memory on a long
 # unattended run; nothing needs more than the most recent handful.
@@ -124,9 +150,17 @@ class RobotUnreachable(TeleopError):
     definition, and never evidence of the current state. If you need the robot stopped and
     cannot confirm delivery, use the physical E-stop."""
 
-    def __init__(self, message: str, last_known: NavigationStatus | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        last_known: NavigationStatus | None = None,
+        goal_id: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.last_known = last_known
+        # The goal a start request was for, when there was one. The request may have been
+        # delivered, so this is the id to cancel or await: `await_navigation(e.goal_id)`.
+        self.goal_id = goal_id
 
 
 class RemoteTeleop:
@@ -203,11 +237,19 @@ class RemoteTeleop:
         self._navigation: NavigationStatus | None = None
         self._navigation_waiters: dict[str, asyncio.Future[NavigationStatus]] = {}
         self._navigation_goal_waiters: dict[str, asyncio.Future[NavigationStatus]] = {}
+        # goal_id -> its terminal status, newest last. The one-slot `_navigation` cache is
+        # overwritten by the next trip, so a goal that was REPLACED would otherwise be
+        # forgotten before anyone asked how it ended.
+        self._navigation_finished: OrderedDict[str, NavigationStatus] = OrderedDict()
         self._sensors: SensorStreamStatus | None = None
         self._sensor_waiters: dict[str, asyncio.Future[SensorStreamStatus]] = {}
         self._frame_waiters: dict[str, dict[str, Any]] = {}   # request_id -> {"chunks", "n", "error", "event"}
         self._lidar: LidarScan | None = None
         self._imu: ImuSample | None = None
+        self._map_pose: MapPose | None = None
+        self._navigation_map: NavigationMap | None = None
+        # request_id -> {"chunks": {i: data}, "n", "meta", "error", "event", "first"}
+        self._map_waiters: dict[str, dict[str, Any]] = {}
         self._stream_queues: set[asyncio.Queue[Any]] = set()
         self._tasks: set[asyncio.Task[Any]] = set()
         self._jog_payload: dict[str, Any] | None = None
@@ -292,6 +334,10 @@ class RemoteTeleop:
             if not sensor_waiter.done():
                 sensor_waiter.set_exception(RobotUnreachable("sensor stream session closed"))
         self._sensor_waiters.clear()
+        for map_waiter in list(self._map_waiters.values()):
+            map_waiter["closed"] = True
+            map_waiter["event"].set()
+        self._map_waiters.clear()
         with contextlib.suppress(Exception):
             self._signaling.send_bye(self._session_token)
         with contextlib.suppress(Exception):
@@ -940,16 +986,15 @@ class RemoteTeleop:
         name: str | None = None,
         goal_id: str | None = None,
         timeout: float = 5.0,
+        capability: str = "named_navigation",
+        **fields: Any,
     ) -> NavigationStatus:
-        info = self._info
-        if info is not None and info.supports("named_navigation") is False:
-            raise TeleopError(
-                f"navigation {action!r}: this robot does not advertise the "
-                "named_navigation capability"
-            )
+        self._require_capability(capability, f"navigation {action!r}")
         self._require_connected(f"navigation({action!r})")
         request_id = str(uuid.uuid4())
-        frame = protocol.navigation(action, request_id, name=name, goal_id=goal_id)
+        frame = protocol.navigation(
+            action, request_id, name=name, goal_id=goal_id, **fields
+        )
         future: asyncio.Future[NavigationStatus] = asyncio.get_running_loop().create_future()
         self._navigation_waiters[request_id] = future
         try:
@@ -963,9 +1008,17 @@ class RemoteTeleop:
                 raise RobotUnreachable(
                     f"navigation {action!r}: no reply within {timeout:.0f}s",
                     self._navigation,
+                    goal_id=goal_id,
                 ) from None
         finally:
             self._navigation_waiters.pop(request_id, None)
+
+    def _require_capability(self, capability: str, what: str) -> None:
+        info = self._info
+        if info is not None and info.supports(capability) is False:
+            raise TeleopError(
+                f"{what}: this robot does not advertise the {capability} capability"
+            )
 
     async def _await_reply(
         self, future: asyncio.Future[_Reply], frame: dict[str, Any], timeout: float
@@ -999,16 +1052,371 @@ class RemoteTeleop:
         (the reply's `replaced` says which happened). Refused while a goal is active."""
         return await self._navigation_request("remember_waypoint", name=name, timeout=timeout)
 
-    async def delete_waypoint(self, name: str, timeout: float = 5.0) -> NavigationStatus:
-        """Delete a saved destination. Refused while a goal is active."""
-        return await self._navigation_request("delete_waypoint", name=name, timeout=timeout)
+    async def delete_waypoint(
+        self,
+        name: str,
+        timeout: float = 5.0,
+        *,
+        expected_saved_at_unix: float | None = None,
+    ) -> NavigationStatus:
+        """Delete a saved destination. Refused while a goal is active.
 
-    async def navigate_to_waypoint(self, name: str, timeout: float = 5.0) -> NavigationStatus:
+        `expected_saved_at_unix`: the `saved_at_unix` you last saw for it. The robot then
+        refuses the delete if someone changed the waypoint since."""
+        return await self._navigation_request(
+            "delete_waypoint",
+            name=name,
+            timeout=timeout,
+            expected_saved_at_unix=expected_saved_at_unix,
+        )
+
+    # --- outbound: the saved map, waypoints by pose, trips to a point -----------------------
+    #
+    # Capability `navigation_map` (the map, waypoint poses and edits) and
+    # `navigation_goal_pose` (navigate_to_pose). Poses are metres and radians in the saved
+    # map's frame (types.MapPoint). The robot validates every pose against its map: it keeps
+    # it, moves it a short distance to keep clear of obstacles (the reply carries the pose it
+    # used, `ok` stays True and `.adjusted` is True), or refuses it (`ok=False`).
+    # `map_sha256` is the fingerprint of the map the pose was placed on; the robot refuses it
+    # once that is no longer its active map, so fetch the map again and re-place.
+
+    @staticmethod
+    def _pose_fields(
+        what: str, x: float, y: float, yaw: float | None, map_sha256: str
+    ) -> dict[str, Any]:
+        """Validated pose fields for a navigation frame.
+
+        Fails HERE, before anything is sent, on what the robot would refuse anyway: a
+        value that is not a real number (bools are not), NaN or infinity, a point beyond
+        the protocol's bounds, or a map fingerprint that is not 64 hex characters. The yaw
+        is wrapped into (-pi, pi]."""
+        fields: dict[str, Any] = {}
+        for key, value in (("x", x), ("y", y), ("yaw", yaw)):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (numbers.Real, Decimal)):
+                raise TypeError(f"{what}: {key} must be a number")
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError(f"{what}: {key} must be finite")
+            if key == "yaw":
+                number = math.atan2(math.sin(number), math.cos(number))
+            elif abs(number) > _POSE_LIMIT_M:
+                raise ValueError(f"{what}: {key} is beyond {_POSE_LIMIT_M:g} m")
+            fields[key] = number
+        if (
+            not isinstance(map_sha256, str)
+            or len(map_sha256) != 64
+            or any(character not in "0123456789abcdef" for character in map_sha256)
+        ):
+            raise ValueError(
+                f"{what}: map_sha256 must be the 64-character fingerprint of the map the "
+                "pose was placed on (NavigationMap.map_sha256)"
+            )
+        fields["map_sha256"] = map_sha256
+        return fields
+
+    async def remember_waypoint_at(
+        self,
+        name: str,
+        x: float,
+        y: float,
+        yaw: float,
+        map_sha256: str,
+        *,
+        timeout: float = 5.0,
+    ) -> NavigationStatus:
+        """Save a waypoint at a pose on the map (not where the robot stands). It is stored
+        as "placed" and unverified until the robot reaches it. Reusing a name replaces that
+        waypoint (the reply's `replaced` says so). Does not move the robot."""
+        fields = self._pose_fields("remember_waypoint_at", x, y, yaw, map_sha256)
+        return await self._navigation_request(
+            "remember_waypoint_at",
+            name=name,
+            timeout=timeout,
+            capability="navigation_map",
+            **fields,
+        )
+
+    async def move_waypoint(
+        self,
+        name: str,
+        x: float,
+        y: float,
+        yaw: float,
+        map_sha256: str,
+        *,
+        timeout: float = 5.0,
+        expected_saved_at_unix: float | None = None,
+    ) -> NavigationStatus:
+        """Move a waypoint to a pose on the map. It becomes "placed" and unverified. Refused
+        for the waypoint a running trip is heading to. Does not move the robot."""
+        fields = self._pose_fields("move_waypoint", x, y, yaw, map_sha256)
+        return await self._navigation_request(
+            "move_waypoint",
+            name=name,
+            timeout=timeout,
+            capability="navigation_map",
+            expected_saved_at_unix=expected_saved_at_unix,
+            **fields,
+        )
+
+    async def rename_waypoint(
+        self,
+        name: str,
+        new_name: str,
+        map_sha256: str,
+        *,
+        timeout: float = 5.0,
+        expected_saved_at_unix: float | None = None,
+    ) -> NavigationStatus:
+        """Rename a waypoint. Refused when another waypoint on the map has the new name
+        (names match case-insensitively)."""
+        fields = self._pose_fields("rename_waypoint", 0.0, 0.0, None, map_sha256)
+        return await self._navigation_request(
+            "rename_waypoint",
+            name=name,
+            timeout=timeout,
+            capability="navigation_map",
+            new_name=new_name,
+            map_sha256=fields["map_sha256"],
+            expected_saved_at_unix=expected_saved_at_unix,
+        )
+
+    async def navigate_to_pose(
+        self,
+        x: float,
+        y: float,
+        map_sha256: str,
+        *,
+        yaw: float | None = None,
+        timeout: float = START_TIMEOUT_S,
+    ) -> NavigationStatus:
+        """Start ONE Nav2 goal to a point on the saved map. **This moves the robot.**
+
+        The same trip as navigate_to_waypoint() in every other respect: it returns when the
+        robot ACKNOWLEDGES the request, the reply's `goal_id` goes to await_navigation(), and
+        cancel_navigation() stops it. The reply's `state` is usually "starting" or
+        "preparing", and a robot whose navigation was not running can stay in "preparing"
+        for one to three minutes before it moves.
+
+        `yaw` is keyword-only. Without it the robot ends facing the way it travelled, and
+        the reply's `goal_pose.yaw` is a placeholder until the goal is actually sent. The
+        reply's `goal_pose` position is where the robot will go, which can be up to 0.30 m
+        from the point asked for when that was too close to an obstacle (`.adjusted`).
+
+        Calling this (or navigate_to_waypoint) again while YOUR trip is running replaces it:
+        the old goal ends "canceled" with error "replaced by a new goal". The robot can also
+        refuse the replacement ("try again in a moment") while the earlier trip is still
+        starting or being canceled: check `ok`. Another session's trip is never replaced;
+        that request is refused.
+
+        If this raises RobotUnreachable the request may still have been delivered: the
+        exception's `goal_id` is the goal to cancel or await.
+
+        Keep the robot in sight and its path clear."""
+        fields = self._pose_fields("navigate_to_pose", x, y, yaw, map_sha256)
+        return await self._navigation_request(
+            "start_pose",
+            goal_id=str(uuid.uuid4()),
+            timeout=timeout,
+            capability="navigation_goal_pose",
+            **fields,
+        )
+
+    async def get_navigation_map(
+        self,
+        *,
+        map_sha256: str | None = None,
+        timeout: float = _MAP_TOTAL_S,
+        idle_timeout: float = _MAP_IDLE_S,
+    ) -> NavigationMap:
+        """Fetch the robot's active saved map.
+
+        It arrives as many small frames and is rebuilt here. The last map fetched is kept:
+        pass `map_sha256` (every NavigationStatus carries the active map's) to get it back
+        without asking the robot, or even being connected, when it is still that map.
+
+        `timeout` bounds the whole call. `idle_timeout` is how long the link may stay silent
+        (no NEW chunk) before the map is asked for once more; an earlier request that then
+        comes back to life still counts.
+
+        Raises TeleopError when the robot refuses (no map saved, unreadable) or sends a map
+        that cannot be rebuilt, and RobotUnreachable when the transfer does not complete in
+        time. RobotUnreachable is a TeleopError: catch it first. Never returns a partial
+        map."""
+        self._require_capability("navigation_map", "navigation 'get_map'")
+        cached = self._navigation_map
+        if map_sha256 and cached is not None and cached.map_sha256 == map_sha256:
+            return cached
+        self._require_connected("navigation('get_map')")
+        fetch: dict[str, Any] = {
+            "event": asyncio.Event(), "error": None, "closed": False,
+            "transfers": {}, "done": None, "progress": 0,
+        }
+        deadline = time.monotonic() + timeout
+        frames: list[dict[str, Any]] = []
+        try:
+            for attempt in range(2):
+                request_id = str(uuid.uuid4())
+                frame = protocol.navigation("get_map", request_id)
+                frames.append(frame)
+                fetch["transfers"][request_id] = {"chunks": {}, "n": None, "meta": None}
+                self._map_waiters[request_id] = fetch
+                if not self._send(frame):
+                    raise RobotUnreachable(
+                        "navigation 'get_map': control channel is not open", self._navigation
+                    )
+                quiet_until = time.monotonic() + idle_timeout
+                while True:
+                    if fetch["closed"]:
+                        raise RobotUnreachable("navigation session closed", self._navigation)
+                    if fetch["error"] is not None:
+                        raise TeleopError(f"navigation 'get_map': {fetch['error']}")
+                    if fetch["done"] is not None:
+                        built = self._build_map(fetch["transfers"][fetch["done"]])
+                        self._navigation_map = built
+                        return built
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise RobotUnreachable(
+                            f"navigation 'get_map': not complete after {timeout:.0f}s",
+                            self._navigation,
+                        )
+                    if now >= quiet_until:
+                        break  # silent for too long: ask once more, or give up
+                    seen = fetch["progress"]
+                    fetch["event"].clear()
+                    # Re-checked after clear(): a chunk that landed just before it is
+                    # not lost.
+                    if fetch["progress"] == seen and fetch["done"] is None and not (
+                        fetch["closed"] or fetch["error"]
+                    ):
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                fetch["event"].wait(),
+                                min(REQUEST_RETRY_S, quiet_until - now, deadline - now),
+                            )
+                    if fetch["progress"] != seen:
+                        quiet_until = time.monotonic() + idle_timeout
+                    elif fetch["transfers"][request_id]["n"] is None:
+                        # Nothing of this request has landed yet: re-send the SAME
+                        # frame (the robot answers each id once).
+                        self._send(frame)
+                if attempt == 1:
+                    break
+            raise RobotUnreachable(
+                f"navigation 'get_map': nothing new arrived for {idle_timeout:.0f}s, twice",
+                self._navigation,
+            )
+        finally:
+            for sent in frames:
+                self._map_waiters.pop(sent["request_id"], None)
+
+    @staticmethod
+    def _build_map(waiter: dict[str, Any]) -> NavigationMap:
+        meta = waiter["meta"]
+        if meta is None:
+            raise TeleopError("navigation 'get_map': the map's size and origin never arrived")
+        try:
+            png = base64.b64decode(
+                "".join(waiter["chunks"][i] for i in range(waiter["n"])), validate=True
+            )
+        except (ValueError, KeyError) as error:
+            raise TeleopError(f"navigation 'get_map': the map did not rebuild: {error}") from None
+        expected = meta.get("bytes")
+        if isinstance(expected, int) and expected and len(png) != expected:
+            raise TeleopError(
+                f"navigation 'get_map': rebuilt {len(png)} bytes, expected {expected}"
+            )
+        return NavigationMap(
+            map_sha256=meta["map_sha256"],
+            width=meta["width"],
+            height=meta["height"],
+            resolution=meta["resolution"],
+            origin_x=meta["origin_x"],
+            origin_y=meta["origin_y"],
+            png=png,
+        )
+
+    def _ingest_map_chunk(self, obj: dict[str, Any]) -> None:
+        request_id = str(obj.get("request_id") or "")
+        fetch = self._map_waiters.get(request_id)
+        if fetch is None:
+            return  # a request this client gave up on
+        transfer = fetch["transfers"][request_id]
+
+        def fail(reason: str) -> None:
+            fetch["error"] = reason
+            fetch["event"].set()
+
+        def whole(value: Any, low: int, high: int) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+        i, n, data = obj.get("i"), obj.get("n"), obj.get("data")
+        if (
+            not isinstance(n, int)
+            or not isinstance(i, int)
+            or not whole(n, 1, _MAP_MAX_CHUNKS)
+            or not whole(i, 0, n - 1)
+            or not isinstance(data, str)
+            or not 1 <= len(data) <= _MAP_MAX_CHUNK_CHARS
+            or (transfer["n"] is not None and transfer["n"] != n)
+        ):
+            fail("malformed navigation_map chunk")
+            return
+        transfer["n"] = n
+        if i == 0:
+            origin = obj.get("origin")
+            sha, resolution = obj.get("map_sha256"), obj.get("resolution")
+            width, height = obj.get("width"), obj.get("height")
+            if (
+                not isinstance(sha, str) or len(sha) != 64
+                or not whole(width, 1, _MAP_MAX_SIDE)
+                or not whole(height, 1, _MAP_MAX_SIDE)
+                or not isinstance(resolution, (int, float))
+                or isinstance(resolution, bool) or not resolution > 0
+                or not isinstance(origin, dict)
+                or not all(
+                    isinstance(origin.get(axis), (int, float))
+                    and not isinstance(origin.get(axis), bool)
+                    for axis in ("x", "y")
+                )
+                or obj.get("format", "png") != "png"
+            ):
+                fail("navigation_map chunk 0 lacks the map's size or origin")
+                return
+            transfer["meta"] = {
+                "map_sha256": sha, "width": width, "height": height,
+                "resolution": float(resolution), "origin_x": float(origin["x"]),
+                "origin_y": float(origin["y"]), "bytes": obj.get("bytes"),
+            }
+        if i in transfer["chunks"]:
+            return  # a repeat is not progress: it must not keep a stalled fetch alive
+        transfer["chunks"][i] = data
+        fetch["progress"] += 1
+        if len(transfer["chunks"]) == n:
+            fetch["done"] = request_id
+        fetch["event"].set()
+
+    @property
+    def navigation_map(self) -> NavigationMap | None:
+        """The last map get_navigation_map() rebuilt, or None."""
+        return self._navigation_map
+
+    @property
+    def map_pose(self) -> MapPose | None:
+        """The last map pose received, or None (see configure_sensor_streams(pose_hz=))."""
+        return self._map_pose
+
+    async def navigate_to_waypoint(
+        self, name: str, timeout: float = START_TIMEOUT_S
+    ) -> NavigationStatus:
         """Start ONE Nav2 goal to a saved destination. **This moves the robot.**
 
         Returns as soon as the robot ACKNOWLEDGES the request -- not when the goal finishes.
         Pass the reply's `goal_id` to await_navigation() to wait for the outcome. An `ok=False`
-        reply is returned, not raised: "waypoint not found", "navigation is active" and
+        reply is returned, not raised: "no place named ...", another session owning the trip, and
         "software E-stop is active" are ordinary answers a caller inspects.
 
         The robot owns localization, active-map matching, motion safety and the single-goal
@@ -1039,12 +1447,21 @@ class RemoteTeleop:
         goal_id, so a subscriber that cares can order them itself."""
         return self._navigation
 
-    async def await_navigation(self, goal_id: str, timeout: float = 120.0) -> NavigationStatus:
+    async def await_navigation(
+        self, goal_id: str, timeout: float = AWAIT_NAVIGATION_S
+    ) -> NavigationStatus:
         """Wait for `goal_id` to reach a terminal state, without polling.
+
+        Answers at once for a goal that already finished, including one that was replaced
+        by a newer start before this was called (the last few finished goals are kept).
+        The default allows for the one to three minutes a robot can spend getting ready.
 
         Raises RobotUnreachable if the timeout expires first -- which does NOT mean the goal
         stopped, only that it had not finished and reported so in time. The exception carries
         the robot's last snapshot on `.last_known`."""
+        finished = self._navigation_finished.get(goal_id)
+        if finished is not None:
+            return finished
         current = self._navigation
         if current is not None and current.goal_id == goal_id and current.terminal:
             return current
@@ -1077,17 +1494,27 @@ class RemoteTeleop:
         lidar_hz: float | None = None,
         imu_hz: float | None = None,
         lidar_max_points: int | None = None,
+        pose_hz: float | None = None,
         timeout: float = 5.0,
     ) -> SensorStreamStatus:
-        """Turn the opt-in LiDAR/IMU feeds on, off, or up. At least one setting is required.
+        """Turn the opt-in LiDAR/IMU/map-pose feeds on, off, or up. At least one setting is
+        required.
+
+        `pose_hz` (0-5, capability `navigation_map`) is the robot's pose on its saved map,
+        delivered via `.on("map_pose")` or the `map_pose` property, only while the robot is
+        localized on that map.
 
         Omitted settings keep their current robot-side value; a rate of 0 stops that feed.
         Bounds (revalidated on the robot): lidar_hz 0-10, imu_hz 0-50, lidar_max_points
         16-1440. Samples then arrive via `.on("lidar_scan")` / `.on("imu")` or the
         latest_* accessors. Keep rates only as high as the application needs -- these share
         the control channel with navigation and motion."""
-        if lidar_hz is None and imu_hz is None and lidar_max_points is None:
+        if lidar_hz is None and imu_hz is None and lidar_max_points is None and pose_hz is None:
             raise ValueError("configure_sensor_streams requires at least one setting")
+        if pose_hz is not None:
+            if not 0.0 <= pose_hz <= POSE_MAX_HZ:
+                raise ValueError(f"pose_hz must be between 0 and {POSE_MAX_HZ:g}")
+            self._require_capability("navigation_map", "sensor_stream pose_hz")
         if lidar_hz is not None and not 0.0 <= lidar_hz <= LIDAR_MAX_HZ:
             raise ValueError(f"lidar_hz must be between 0 and {LIDAR_MAX_HZ:g}")
         if imu_hz is not None and not 0.0 <= imu_hz <= IMU_MAX_HZ:
@@ -1106,6 +1533,7 @@ class RemoteTeleop:
             lidar_hz=lidar_hz,
             imu_hz=imu_hz,
             lidar_max_points=lidar_max_points,
+            pose_hz=pose_hz,
             timeout=timeout,
         )
 
@@ -1121,6 +1549,7 @@ class RemoteTeleop:
         lidar_hz: float | None = None,
         imu_hz: float | None = None,
         lidar_max_points: int | None = None,
+        pose_hz: float | None = None,
         timeout: float = 5.0,
     ) -> SensorStreamStatus:
         info = self._info
@@ -1137,6 +1566,7 @@ class RemoteTeleop:
             lidar_hz=lidar_hz,
             imu_hz=imu_hz,
             lidar_max_points=lidar_max_points,
+            pose_hz=pose_hz,
         )
         future: asyncio.Future[SensorStreamStatus] = asyncio.get_running_loop().create_future()
         self._sensor_waiters[request_id] = future
@@ -1635,6 +2065,13 @@ class RemoteTeleop:
                 if not policy_future.done():
                     policy_future.set_result(parsed)
         elif kind == "navigation_status" and isinstance(parsed, NavigationStatus):
+            if parsed.request_id and parsed.request_id in self._map_waiters:
+                # A get_map the robot refused answers with a status, not chunks. It is the
+                # reply to that request, not a navigation event.
+                map_fetch = self._map_waiters[parsed.request_id]
+                map_fetch["error"] = parsed.error or "the map is unavailable"
+                map_fetch["event"].set()
+                return
             if parsed.request_id:
                 nav_future = self._navigation_waiters.pop(parsed.request_id, None)
                 if nav_future is not None and not nav_future.done():
@@ -1652,6 +2089,10 @@ class RemoteTeleop:
             if not regressed:
                 self._navigation = parsed
             if parsed.goal_id and parsed.terminal:
+                self._navigation_finished[parsed.goal_id] = parsed
+                self._navigation_finished.move_to_end(parsed.goal_id)
+                while len(self._navigation_finished) > FINISHED_GOALS:
+                    self._navigation_finished.popitem(last=False)
                 goal_future = self._navigation_goal_waiters.pop(parsed.goal_id, None)
                 if goal_future is not None and not goal_future.done():
                     goal_future.set_result(parsed)
@@ -1666,6 +2107,13 @@ class RemoteTeleop:
             self._lidar = parsed
         elif kind == "imu" and isinstance(parsed, ImuSample):
             self._imu = parsed
+        elif kind == "navigation_map":
+            self._ingest_map_chunk(obj)
+            return  # transport detail of get_navigation_map(), not an event
+        elif kind == "map_pose":
+            if not isinstance(parsed, MapPose):
+                return  # malformed: never hand a listener a pose the robot did not send
+            self._map_pose = parsed
         self._emit(kind, parsed if parsed is not None else obj)
 
     # --- internals -------------------------------------------------------------------------
@@ -1774,14 +2222,18 @@ def _merge_telemetry(previous: Telemetry | None, incoming: Telemetry) -> Telemet
 # worst of both: people depend on it anyway, and nothing stops it changing.
 __all__ = [
     "ACTION_HISTORY",
+    "AWAIT_NAVIGATION_S",
+    "FINISHED_GOALS",
     "IMU_MAX_HZ",
     "JOG_HZ",
     "LIDAR_MAX_HZ",
     "LIDAR_MAX_POINTS",
     "LIDAR_MIN_POINTS",
+    "POSE_MAX_HZ",
     "REQUEST_RETRY_S",
     "RETRY_S",
     "ROBOT_WAIT_S",
+    "START_TIMEOUT_S",
     "RemoteTeleop",
     "RobotUnreachable",
     "TeleopError",
