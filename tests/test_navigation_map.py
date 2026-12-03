@@ -29,6 +29,17 @@ from nori_sdk.mock import MockRobot, mock_session, sim_map
 SHA = "a" * 64
 
 
+async def under_way(robot: Any, goal_id: str | None) -> None:
+    """Wait until the trip is actually moving. A robot refuses to replace a trip whose
+    goal is still on its way to Nav2 ("try again in a moment"), so a redirect waits."""
+    for _ in range(200):
+        status = robot.navigation_status
+        if status is not None and status.goal_id == goal_id and status.state == "navigating":
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("the trip never got under way")
+
+
 class NoMap(MockRobot):
     """Refuses get_map the way a robot with no saved map does."""
 
@@ -256,21 +267,24 @@ async def test_places_can_be_set_listed_with_poses_moved_and_renamed():
         placed = await robot.remember_waypoint_at("Sofa", 0.0, 0.0, 1.5, SHA)
         assert placed.ok and placed.replaced is False and not placed.adjusted
         sofa = placed.waypoint
-        assert sofa is not None
-        assert (sofa.name, sofa.x, sofa.y, sofa.yaw) == ("Sofa", 0.0, 0.0, 1.5)
+        assert sofa is not None and sofa.pose is not None
+        assert (sofa.name, sofa.pose.x, sofa.pose.y, sofa.pose.yaw) == ("Sofa", 0.0, 0.0, 1.5)
         assert sofa.source == "placed" and sofa.verified is False
+        assert placed.error is None and placed.note is None
 
         assert (await robot.list_waypoints()).waypoints == (sofa,)
 
         moved = await robot.move_waypoint(
             "sofa", 0.5, 0.2, 0.0, SHA, expected_saved_at_unix=sofa.saved_at_unix
         )
-        assert moved.ok and moved.waypoint is not None
-        assert (moved.waypoint.name, moved.waypoint.x, moved.waypoint.y) == ("Sofa", 0.5, 0.2)
+        assert moved.ok and moved.waypoint is not None and moved.waypoint.pose is not None
+        assert moved.waypoint.name == "Sofa"
+        assert (moved.waypoint.pose.x, moved.waypoint.pose.y) == (0.5, 0.2)
 
         renamed = await robot.rename_waypoint("Sofa", "Couch", SHA)
-        assert renamed.ok and renamed.waypoint is not None
-        assert renamed.waypoint.name == "Couch" and renamed.waypoint.x == 0.5
+        assert renamed.ok and renamed.waypoint is not None and renamed.waypoint.pose
+        assert renamed.name == "Couch"                 # the waypoint as it is now called
+        assert renamed.waypoint.name == "Couch" and renamed.waypoint.pose.x == 0.5
         assert [w.name for w in (await robot.list_waypoints()).waypoints or ()] == ["Couch"]
 
 
@@ -278,9 +292,12 @@ async def test_a_pose_by_a_wall_is_moved_clear_and_one_in_furniture_is_refused()
     async with mock_session() as robot:
         await robot.wait_ready()
         near = await robot.remember_waypoint_at("By the wall", sim_map.ORIGIN_X + 0.2, 0.0, 0.0, SHA)
-        assert near.ok and near.adjusted
-        assert near.waypoint is not None and near.waypoint.x is not None
-        assert near.waypoint.x > sim_map.ORIGIN_X + 0.3
+        # Accepted, moved, and said so in fields: `error` is for failures only.
+        assert near.ok and near.adjusted and near.error is None
+        assert near.note is not None and near.note.startswith("moved 0.")
+        assert near.note.endswith("to keep clear of obstacles")
+        assert near.waypoint is not None and near.waypoint.pose is not None
+        assert near.waypoint.pose.x > sim_map.ORIGIN_X + 0.3
 
         inside = await robot.remember_waypoint_at("Cabinet", 1.05, 1.0, 0.0, SHA)
         assert not inside.ok and "too close to an obstacle" in (inside.error or "")
@@ -302,6 +319,9 @@ async def test_edits_from_a_stale_view_are_refused():
         assert "changed by someone else" in (stale.error or "")
         stale_delete = await robot.delete_waypoint("Sofa", expected_saved_at_unix=seen + 1)
         assert not stale_delete.ok and stale_delete.deleted is False
+        assert stale_delete.error == (
+            "waypoint changed after deletion was prepared; prepare it again"
+        )
         await robot.remember_waypoint_at("Desk", 0.5, 0.5, 0.0, SHA)
         assert "already exists" in ((await robot.rename_waypoint("Sofa", "DESK", SHA)).error or "")
         assert "no place named" in ((await robot.rename_waypoint("Nope", "X", SHA)).error or "")
@@ -330,17 +350,52 @@ async def test_a_trip_to_a_point_arrives_and_reports_where_it_went():
     async with mock_session(double) as robot:
         await robot.wait_ready()
         started = await robot.navigate_to_pose(1.5, 0.0, SHA)
-        assert started.ok and started.goal_id and started.state == "navigating"
-        assert started.name is None
+        # Acknowledged, not yet moving: the robot says "starting" (or "preparing").
+        assert started.ok and started.goal_id and started.state == "starting"
+        assert started.active and started.name is None
         assert started.goal_pose is not None
-        # No heading asked for: facing the way it travels (straight along +x here).
         assert (started.goal_pose.x, started.goal_pose.y) == (1.5, 0.0)
-        assert started.goal_pose.yaw == pytest.approx(0.0)
         sent = next(m for m in double.received if m.get("action") == "start_pose")
         assert sent["map_sha256"] == SHA and "yaw" not in sent
 
         finished = await robot.await_navigation(started.goal_id, timeout=3.0)
-        assert finished.state == "succeeded" and finished.goal_pose == started.goal_pose
+        assert finished.state == "succeeded" and finished.goal_pose is not None
+        assert (finished.goal_pose.x, finished.goal_pose.y) == (1.5, 0.0)
+
+
+async def test_without_a_heading_the_yaw_is_a_placeholder_until_the_trip_is_under_way():
+    async with mock_session() as robot:
+        await robot.wait_ready()
+        started = await robot.navigate_to_pose(0.0, 1.0, SHA)     # straight "up" the map
+        assert started.goal_pose is not None and started.goal_pose.yaw == 0.0
+        await under_way(robot, started.goal_id)
+        moving = robot.navigation_status
+        assert moving is not None and moving.goal_pose is not None
+        assert moving.goal_pose.yaw == pytest.approx(math.pi / 2)  # the way it travels
+
+
+async def test_a_trip_can_spend_a_long_time_getting_ready_before_it_moves():
+    double = MockRobot(navigation_prepare_s=90.0)
+    async with mock_session(double, telemetry_hz=0) as robot:
+        await robot.wait_ready()
+        started = await robot.navigate_to_pose(1.5, 0.0, SHA)
+        assert started.ok and started.state == "preparing" and started.active
+
+        async def advance(seconds: float, step: float) -> None:
+            for _ in range(int(seconds / step)):
+                double.step(step)
+                for raw in double.drain_events():
+                    robot._handle_frame(raw)
+
+        await advance(60.0, 1.0)
+        assert robot.navigation_status is not None
+        assert robot.navigation_status.state == "preparing"
+        # A new point while it is still getting ready swaps the goal and keeps the wait.
+        redirected = await robot.navigate_to_pose(0.5, 0.5, SHA)
+        assert redirected.ok and redirected.state == "preparing" and redirected.goal_id
+        assert (await robot.await_navigation(started.goal_id or "", timeout=1.0)).state == "canceled"
+        await advance(35.0, 0.5)
+        assert (await robot.await_navigation(redirected.goal_id, timeout=1.0)).state == "succeeded"
 
 
 async def test_a_heading_is_kept_when_given():
@@ -356,6 +411,7 @@ async def test_a_new_point_replaces_your_trip_and_the_old_goal_ends_canceled():
         first = await robot.navigate_to_pose(1.5, 0.0, SHA)
         assert first.goal_id
         waiting = asyncio.ensure_future(robot.await_navigation(first.goal_id, timeout=3.0))
+        await under_way(robot, first.goal_id)
         second = await robot.navigate_to_pose(0.2, 1.0, SHA)
         assert second.ok and second.goal_id and second.goal_id != first.goal_id
         ended = await waiting
@@ -369,10 +425,52 @@ async def test_a_point_the_robot_cannot_place_is_refused_without_moving():
     async with mock_session() as robot:
         await robot.wait_ready()
         refused = await robot.navigate_to_pose(1.05, 1.0, SHA)
-        assert not refused.ok and not refused.active
-        assert "too close to an obstacle" in (refused.error or "")
+        # From idle the robot records the trip as failed under its goal id: never active.
+        assert not refused.ok and not refused.active and refused.state == "failed"
+        assert refused.goal_id and "too close to an obstacle" in (refused.error or "")
+        assert (await robot.await_navigation(refused.goal_id, timeout=1.0)).state == "failed"
         stale = await robot.navigate_to_pose(0.0, 0.0, "b" * 64)
-        assert "map has changed" in (stale.error or "")
+        assert stale.state == "failed" and "map has changed" in (stale.error or "")
+
+
+async def test_a_redirect_sent_before_the_trip_is_under_way_is_refused_try_again():
+    async with mock_session(telemetry_hz=0) as robot:
+        await robot.wait_ready()
+        first = await robot.navigate_to_pose(1.5, 0.0, SHA)
+        # Nothing has ticked: the first goal is still on its way to Nav2.
+        too_soon = await robot.navigate_to_pose(0.2, 1.0, SHA)
+        assert not too_soon.ok and "just starting; try again" in (too_soon.error or "")
+        # The reply describes the EARLIER trip, which carries on.
+        assert too_soon.active and too_soon.goal_id == first.goal_id
+
+
+async def test_a_bad_redirect_leaves_the_running_trip_alone():
+    async with mock_session() as robot:
+        await robot.wait_ready()
+        first = await robot.navigate_to_pose(1.5, 0.0, SHA)
+        await under_way(robot, first.goal_id)
+        refused = await robot.navigate_to_pose(1.05, 1.0, SHA)
+        assert not refused.ok and refused.active and refused.goal_id == first.goal_id
+        assert first.goal_id
+        assert (await robot.await_navigation(first.goal_id, timeout=3.0)).state == "succeeded"
+
+
+async def test_an_estop_mid_trip_cancels_it():
+    async with mock_session() as robot:
+        await robot.wait_ready()
+        started = await robot.navigate_to_pose(1.5, 0.0, SHA)
+        await under_way(robot, started.goal_id)
+        robot.estop()
+        assert started.goal_id
+        ended = await robot.await_navigation(started.goal_id, timeout=2.0)
+        assert ended.state == "canceled" and ended.error == "software E-stop activated"
+
+
+async def test_a_robot_with_no_map_refuses_get_map():
+    async with mock_session(MockRobot(has_map=False)) as robot:
+        await robot.wait_ready()
+        with pytest.raises(TeleopError, match="could not read active map"):
+            await robot.get_navigation_map()
 
 
 async def test_a_trip_to_a_point_is_refused_while_estopped():
@@ -407,7 +505,8 @@ async def test_the_robots_pose_follows_a_trip_across_the_map():
         poses: list[MapPose] = []
         robot.on("map_pose", poses.append)
         status = await robot.configure_sensor_streams(pose_hz=5)
-        assert status.ok and status.pose_hz == 5 and status.pose_available is True
+        # The reply that turns the stream on cannot have seen a pose yet.
+        assert status.ok and status.pose_hz == 5 and status.pose_available is False
         started = await robot.navigate_to_pose(1.5, 0.0, SHA, yaw=1.0)
         assert started.goal_id
         await robot.await_navigation(started.goal_id, timeout=3.0)
@@ -416,6 +515,23 @@ async def test_the_robots_pose_follows_a_trip_across_the_map():
         assert len(poses) > 3 and poses[0].map_sha256 == SHA
         assert poses[0].x < 1.0
         assert robot.map_pose is not None and robot.map_pose.x == pytest.approx(1.5)
+
+
+async def test_the_pose_goes_quiet_while_the_robot_is_not_localized():
+    double = MockRobot()
+    async with mock_session(double) as robot:
+        await robot.wait_ready()
+        poses: list[MapPose] = []
+        robot.on("map_pose", poses.append)
+        await robot.configure_sensor_streams(pose_hz=5)
+        await asyncio.sleep(0.5)
+        assert poses and (await robot.get_sensor_stream_status()).pose_available is True
+        double.localized = False                        # navigation stopped
+        await asyncio.sleep(0.1)
+        count = len(poses)
+        await asyncio.sleep(0.5)
+        assert len(poses) == count
+        assert (await robot.get_sensor_stream_status()).pose_available is False
 
 
 async def test_the_pose_rate_is_bounded_on_the_client():
@@ -529,6 +645,7 @@ async def test_a_goal_replaced_before_anyone_waited_on_it_still_answers():
     async with mock_session() as robot:
         await robot.wait_ready()
         first = await robot.navigate_to_pose(1.5, 0.0, SHA)
+        await under_way(robot, first.goal_id)
         second = await robot.navigate_to_pose(0.2, 1.0, SHA)
         assert first.goal_id and second.goal_id
         # Asked only now, after the new trip's reply overwrote the one-slot cache.

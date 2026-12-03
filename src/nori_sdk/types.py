@@ -768,6 +768,9 @@ TERMINAL_NAVIGATION_STATES: frozenset[str] = frozenset(
 )
 
 
+# How the robot marks a pose it accepted but moved (nori_navigation ADJUSTED_SAVE_PREFIX).
+_ADJUSTED_PREFIX = "adjusted: "
+
 # The three values of a saved map's image (NavigationMap.rows()).
 MAP_OCCUPIED = 0
 MAP_UNKNOWN = 128
@@ -797,16 +800,14 @@ class MapPoint:
 class WaypointSummary:
     """One saved destination on the robot's active map.
 
-    `x`, `y`, `yaw`, `source` and `verified` are present on robots that advertise the
+    `pose`, `source` and `verified` are present on robots that advertise the
     `navigation_map` capability and None otherwise. `source` says how the pose was captured:
     "driven" (the robot stood there), "exploration" (labelled while mapping) or "placed" (set
     on the map by a client). `verified` turns True once the robot has reached it."""
 
     name: str = ""
     saved_at_unix: float = 0.0
-    x: float | None = None
-    y: float | None = None
-    yaw: float | None = None
+    pose: MapPoint | None = None
     source: str | None = None
     verified: bool | None = None
 
@@ -817,14 +818,10 @@ class WaypointSummary:
         name, saved = _s(obj, "name"), _f(obj, "saved_at_unix")
         if not name or saved is None:
             return None
-        x, y, yaw = _f(obj, "x"), _f(obj, "y"), _f(obj, "yaw")
-        posed = x is not None and y is not None and yaw is not None
         return cls(
             name=name,
             saved_at_unix=saved,
-            x=x if posed else None,
-            y=y if posed else None,
-            yaw=yaw if posed else None,
+            pose=MapPoint.from_wire(obj),
             source=_s(obj, "source") or None,
             verified=_ob(obj, "verified"),
         )
@@ -1004,17 +1001,17 @@ class NavigationStatus:
     waypoints: tuple[WaypointSummary, ...] | None = None
     # The waypoint as the robot STORED it, on the reply to remember_waypoint_at(),
     # move_waypoint() and rename_waypoint(). Its pose can differ slightly from the one
-    # requested when the robot moved it clear of an obstacle; `error` then starts with
-    # "adjusted: " while `ok` stays True.
+    # requested when the robot moved it clear of an obstacle: see `adjusted`.
     waypoint: WaypointSummary | None = None
+    # True when the robot ACCEPTED a pose (`ok` is True) but moved it a short distance to
+    # keep clear of obstacles. `note` says how far ("moved 0.08 m to keep clear of
+    # obstacles") and `waypoint` or `goal_pose` carries the pose it used. `error` is None
+    # then: on these replies it means a failure and nothing else.
+    adjusted: bool = False
+    note: str | None = None
     # Where the current or last trip is headed on the saved map, after the robot placed it.
     # For a trip to a point (navigate_to_pose) `name` is None.
     goal_pose: MapPoint | None = None
-
-    @property
-    def adjusted(self) -> bool:
-        """True when the robot accepted a pose but moved it to keep clear of obstacles."""
-        return self.ok and bool(self.error) and str(self.error).startswith("adjusted: ")
 
     @property
     def terminal(self) -> bool:
@@ -1039,10 +1036,19 @@ class NavigationStatus:
                 if summary is not None:
                     found.append(summary)
             waypoints = tuple(found)
+        ok = obj.get("ok") is True
+        error = _s(obj, "error") or None
+        # On an accepted request the robot uses the error text for one thing only: to say
+        # it moved a pose clear of an obstacle. Lift that out, so `error` always means a
+        # failure and a caller never has to match on its wording.
+        adjusted = bool(ok and error and error.startswith(_ADJUSTED_PREFIX))
+        note = error[len(_ADJUSTED_PREFIX):] if adjusted and error else None
         return cls(
-            ok=obj.get("ok") is True,
+            ok=ok,
             state=state,
             active=obj.get("active") is True,
+            adjusted=adjusted,
+            note=note,
             request_id=_s(obj, "request_id"),
             goal_id=_s(obj, "goal_id"),
             name=_s(obj, "name") or None,
@@ -1051,7 +1057,7 @@ class NavigationStatus:
             estimated_time_remaining_s=_f(obj, "estimated_time_remaining_s"),
             number_of_recoveries=_oi(obj, "number_of_recoveries"),
             error_code=_oi(obj, "error_code"),
-            error=_s(obj, "error") or None,
+            error=None if adjusted else error,
             replaced=_ob(obj, "replaced"),
             deleted=_ob(obj, "deleted"),
             waypoints=waypoints,

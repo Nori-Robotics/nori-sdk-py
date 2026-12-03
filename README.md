@@ -7,11 +7,9 @@ robot's ROS 2 gateway implements.
 It exists for the clients a browser SDK can't serve: headless scripts, policy and agent
 drivers, dataset tooling, CI that drives a robot (or a mock) without a browser.
 
-> **Status: stable (v1, on PyPI).** The pure layers (protocol, types, motion helpers, mock) are complete,
-> tested and spec-conformant. `RemoteTeleop` has driven real hardware: bench sessions on an
-> A3 verified the WebRTC interop path, the base sign convention, pose, link-mode, and the
-> estop confirmation behavior. See [Status](#status) for exactly what is and isn't
-> hardware-verified.
+> **Status: stable (v1, on PyPI).** The protocol, types, motion helpers and mock are
+> complete, tested and spec-conformant, and `RemoteTeleop` has driven A3 hardware. See
+> [Status](#status) for what is and isn't hardware-verified.
 
 ## Install
 
@@ -64,7 +62,7 @@ from nori_sdk.motion import JogBuilder
 async def main():
     auth = UserAuth(SUPABASE_URL, ANON_KEY, "me@example.com", "password")
     signaling = SupabaseSignaling(
-        SUPABASE_URL, ANON_KEY, room="NORI-A3-0001", token_provider=auth.token
+        SUPABASE_URL, ANON_KEY, room=ROBOT_SERIAL, token_provider=auth.token
     )
 
     async with RemoteTeleop(signaling) as robot:
@@ -117,6 +115,9 @@ suite uses and `mock_session()` exists to replace.
 | **Motion** | `jog(payload, duration=)` · `set_jog(payload)` · `stop_jog()` · `action(targets, wait=)` · `pose(side, position_m, orientation_xyzw=, wait=)` |
 | **Safety** | `estop()` · `estop_confirmed(timeout=)` · `reset_latch()` · `reset_arm(arm)` |
 | **Recording** | `record(verb, task=)` |
+| **Navigation** | `list_waypoints()` · `remember_waypoint(name)` · `delete_waypoint(name)` · `navigate_to_waypoint(name)` · `navigate_to_pose(x, y, map_sha256, yaw=)` · `cancel_navigation()` · `await_navigation(goal_id)` · `get_navigation_status()` |
+| **Map** | `get_navigation_map()` · `remember_waypoint_at()` · `move_waypoint()` · `rename_waypoint()` |
+| **Sensors** | `configure_sensor_streams(lidar_hz=, imu_hz=, pose_hz=)` · `get_sensor_stream_status()` |
 | **Video** | `set_video_bitrate(kbps)` · `set_video_paused(bool)` · `frames()` · `snapshot(role=)` |
 | **Events** | `on(kind, cb) -> unsubscribe` · `stream(kind)` |
 
@@ -192,33 +193,42 @@ Four have sharp edges worth knowing before you use them:
 - **`RobotInfo.model` is advisory.** Branch on `descriptor` and `capabilities` so a model this
   SDK has never heard of still works.
 
-### The map, places by pose, and driving to a point
+#### Navigation and the map
+
+`navigate_to_waypoint()` and `navigate_to_pose()` **move the robot**. Both return when the
+robot acknowledges the request; pass the reply's `goal_id` to `await_navigation()` for the
+outcome. A refusal comes back as `ok=False`. A reply that never arrives raises
+`RobotUnreachable`, and the robot may still be acting on the request.
 
 On robots that advertise `navigation_map` and `navigation_goal_pose`:
 
 ```python
 status = await robot.get_navigation_status()
 room = await robot.get_navigation_map(map_sha256=status.map_sha256)   # a NavigationMap
-print(room.width, room.height, room.resolution, room.value_at(1.0, 0.5) == MAP_FREE)
 
 for place in (await robot.list_waypoints()).waypoints or ():
-    print(place.name, place.x, place.y, place.yaw, place.source, place.verified)
+    print(place.name, place.pose, place.source, place.verified)
 
-started = await robot.navigate_to_pose(1.0, 0.5, room.map_sha256)   # MOVES THE ROBOT
+started = await robot.navigate_to_pose(1.0, 0.5, room.map_sha256)     # MOVES THE ROBOT
 if not started.ok:
     raise SystemExit(started.error)
-print("going to", started.goal_pose, "moved clear of an obstacle" if started.adjusted else "")
 print((await robot.await_navigation(started.goal_id)).state)
 ```
 
-`get_navigation_map()` · `remember_waypoint_at()` · `move_waypoint()` · `rename_waypoint()` ·
-`navigate_to_pose()` · `configure_sensor_streams(pose_hz=)` · the `navigation_map` and
-`map_pose` properties. Poses are metres and radians in the saved map's frame: x to the
-right and y up on the image, yaw counter-clockwise from +x. The robot checks every pose
-against its map and keeps it, moves it up to 0.30 m to stay clear, or refuses it; the reply
-carries the pose it used. A start from the session that owns a running trip replaces that
-trip. `yaw` and every `timeout` are keyword-only. See `CHANGELOG.md` (1.2.0) for the
-full contract, including three behaviour changes.
+- **Poses** are metres and radians in the saved map's frame: x to the right and y up on the
+  image, yaw counter-clockwise from +x. `NavigationMap.to_pixel()` / `to_map()` convert for
+  drawing; `to_cell()` and `value_at()` say which cell a point is in.
+- **The robot checks every pose against its map.** It keeps it, moves it up to 0.30 m to
+  stay clear of obstacles (`adjusted` is true and `note` says how far), or refuses it.
+- **`map_sha256`** names the map a pose was placed on. The robot refuses a pose placed on a
+  map that is no longer active; every `NavigationStatus` carries the active one.
+- **A new start replaces your own running trip.** The old goal ends `canceled` with
+  `error == "replaced by a new goal"`. Another session's trip is never replaced.
+- **A start is acknowledged as `starting` or `preparing`.** A robot whose navigation was
+  not running can spend one to three minutes in `preparing` before it moves.
+- **The robot's pose**: `configure_sensor_streams(pose_hz=2)` turns on `map_pose` frames
+  (`robot.on("map_pose", ...)` or the `map_pose` property). They arrive only while the
+  robot is localized on its saved map.
 
 ### Frame vocabulary — `nori_sdk.protocol`
 
@@ -246,7 +256,12 @@ task-space verbs (`x`/`y`/`z`/`pitch`/`yaw` — `shoulder_pan` is the deprecated
 `mock_session()` · `MockRobot` · `LoopbackSignaling` · `loopback_pair`, plus
 `WATCHDOG_PROFILES`, `JOG_SCALE` and `DEFAULT_DESCRIPTOR` for tests that need the numbers.
 `nori_sdk.mock.sim_map` is the double's saved map: a 4 m x 3 m room with walls, a cabinet
-and an unseen corner, the same room as the TypeScript SDK's mock.
+and an unseen corner.
+
+For navigation the double follows the robot where client code most easily goes wrong. A
+start is acknowledged as `starting`, or `preparing` with `navigation_prepare_s=`. A redirect
+sent before the earlier trip is under way is refused. `robot_double.localized = False`
+stops the pose stream, and `has_map=False` refuses `get_map`.
 
 ### Auth — `nori_sdk.auth`
 
@@ -262,9 +277,7 @@ connection is built per offer because the robot restarts its pipeline each sessi
 protocol, not implementation detail.
 
 **Nothing is hard-coded per robot model.** Joints, base DOFs, lifts, cameras and ranges all
-come from the `ack` descriptor. The TypeScript side learned this the hard way: its DOF
-vocabulary ended up re-derived in four places, so adding the 7-DOF arm meant finding all
-of them.
+come from the `ack` descriptor.
 
 **Failures are named.** `ConnectStatus.failure` distinguishes `signaling_unreachable`,
 `robot_absent`, `session_rejected`, `negotiation_failed` and `ice_failed`, so a script can log
@@ -281,20 +294,16 @@ of them.
 
 ## Staying in sync with the TypeScript SDK
 
-There are now **three** implementations of one protocol: `@nori/sdk` (TS), this package, and
-the robot's `nori_gateway/protocol.py`. They are hand-written and will stay hand-written — the
-interesting parts (watchdog handling, descriptor-driven keymaps, ABR) are behavior, not types,
-and codegen wouldn't produce them.
+Three hand-written implementations speak one protocol: `@nori/sdk` (TypeScript), this
+package, and the robot's gateway. The wire contract between them is not hand-verified. It
+lives in [`Nori-Robotics/Nori-Protocol`](https://github.com/Nori-Robotics/Nori-Protocol) as
+JSON Schema plus golden fixtures, in two layers: `daemon/` (what a motion daemon speaks over
+its control port) and `session/` (what a client speaks over the data channel, this SDK's
+layer).
 
-What must *not* stay hand-verified is the wire contract, and it no longer is. The spec lives
-in its own repo — [`Nori-Robotics/Nori-Protocol`](https://github.com/Nori-Robotics/Nori-Protocol) —
-as JSON Schema plus golden fixtures, in two layers: `daemon/` (what a motion daemon speaks over
-its control port) and `session/` (what a client speaks over the data channel — this SDK's layer).
-
-`tests/test_conformance.py` runs this SDK against those files in both directions: every golden
-frame a robot can send must decode, and **every frame this SDK builds must validate against the
-schema**. The second direction is the one that earns its keep — it is what catches "we invented
-a field name", which is exactly how this SDK's base jog ended up addressing DOFs no robot reads.
+`tests/test_conformance.py` runs this SDK against those files in both directions: every
+golden frame a robot can send must decode, and every frame this SDK builds must validate
+against the schema.
 
 ### Mounting the spec
 
@@ -302,113 +311,68 @@ a field name", which is exactly how this SDK's base jog ended up addressing DOFs
 git submodule add git@github.com:Nori-Robotics/Nori-Protocol.git spec/nori-protocol
 ```
 
-Until that exists, point the suite at a local checkout — also how you test a spec change
-before pushing it:
+Or point the suite at a local checkout, which is also how to test a spec change before
+pushing it:
 
 ```bash
 NORI_PROTOCOL_DIR=/path/to/nori-protocol pytest
 ```
 
-With neither, the conformance tests **skip** rather than fail, so a contributor without the
-submodule initialised can still run everything else.
+With neither, the conformance tests skip rather than fail.
 
 ### The xfail policy
 
-Known divergences are marked `xfail(strict=True)` with a reason naming the consequence — not
-deleted, and not left red. The suite stays green, each gap is documented where it will be
-found, and the moment somebody fixes one the test XPASSes and *fails the build*, forcing the
-marker off. A self-retiring TODO list — and it is currently **empty**. All eight divergences
-have been fixed; each former `xfail` is now an ordinary test guarding the fix, kept rather
-than deleted because the consequence each one documents is the part worth preserving.
-
-They shared a shape worth naming, because it is the one this policy exists to catch: each
-made the SDK **report success while doing something else** — a base jog that was silently a
-full stop, a completed action that had not happened, a malformed policy reply that read as a
-running stream, a healthy robot reported offline, a fatal error arriving as an untyped dict,
-one bad repeat blanking a good camera layout. None would have surfaced as an error anywhere.
-A fix here is not done until a mutation reverting it fails exactly one named test;
-`tools/mutate.py` runs all 19.
-
-Still to do, and unchanged: **move policy into data** (the robot-ops manifest already lives in
-`robot-tools.json`; DOF tables and ABR tuning should join it), and codegen only if the protocol
-outgrows what fixtures cover.
+A known divergence from the spec is marked `xfail(strict=True)` with a reason naming its
+consequence. The suite stays green, the gap is documented where it will be found, and the
+test fails the build the moment somebody fixes it, forcing the marker off. The list is
+currently empty. A fix is not done until a mutation reverting it fails exactly one named
+test; `tools/mutate.py` runs them.
 
 ## Status
 
-The whole suite runs with no hardware, no network and no WebRTC stack — `pytest` is the
-authority on the count. **Zero `xfail`s remain** — all eight known divergences from the spec
-are fixed, each pinned by a mutation that fails exactly one named test. See
-[the xfail policy](#the-xfail-policy) for why that number is worth quoting.
+The whole suite runs with no hardware, no network and no WebRTC stack.
 
 Verified against the spec:
 
-- **Every frame-building function in `protocol.py` is exercised by a conformance test** and
-  validates against `nori-protocol`, the base jog and the all-stop frame included. That
-  coverage is measured, not assumed: an earlier version of this line claimed full validation
-  while two builders had no test at all, and one of them was producing an invalid frame.
-- Every golden fixture from both spec layers decodes, including the legacy no-descriptor ack
-  and the L2-shaped frames (bridge-injected telemetry fields, `<session>/episode-NNNN`)
-- `pose()` / `control_pose()` validate against the spec's `control.pose` fixtures; the
-  robot side (A3 gateway) is bench-verified through the full lifecycle including the
-  observed-motion failure guards, and this SDK's pose path ran end-to-end over a live
-  WebRTC session on 2026-08-26 (modelled terminal round-trip)
-- Descriptor-driven motion helpers
-- `MockRobot` — pinned against the real gateway's frame order and record lifecycle,
-  including the gateway's request-id idempotency window (a retry inside it replays the
-  remembered reply; past it the action genuinely re-runs) and its UUID-only request ids
-- `LoopbackSignaling` — in-process transport pair for handshake tests
-- `UserAuth` / `DeviceAuth` — Supabase token providers with refresh, skew clamping and backoff
+- Every frame-building function in `protocol.py` validates against `nori-protocol`, and
+  every golden fixture from both spec layers decodes.
+- `MockRobot` is pinned against the real gateway's frame order, record lifecycle,
+  request-id idempotency window and UUID-only request ids.
 
-Hardware-verified — live bench sessions on A3 hardware drove the robot through this SDK
-end-to-end:
+Verified on A3 hardware, end to end through this SDK:
 
-- `RemoteTeleop`'s WebRTC path: offer/answer against GStreamer's webrtcbin (the RSA-cipher,
-  H.264-fmtp and ICE-trickle interop shims in `webrtc_compat` are each hardware-confirmed),
-  the control channel, and live jog/action driving — including the watchdog keep-alives
-  inside `action(wait=True)` and `pose(wait=True)`.
+- `RemoteTeleop`'s WebRTC path against the robot's GStreamer stack, the control channel,
+  and live jog and action driving, including the watchdog keep-alives inside
+  `action(wait=True)` and `pose(wait=True)`.
 - `SupabaseSignaling` against the live Realtime service.
-- **Link-mode `lan` end-to-end**: detection reads aioice's nominated pairs (aiortc
-  implements no candidate-pair stats), deliberately refuses to call a VPN/tunnel path
-  "lan", and the robot verifiably adopted the tight watchdog profile.
-- **`estop_confirmed()` in both directions**: fast confirmation on a healthy channel, and
-  an honest "assume NOT stopped" raise when the robot latched but the report could not
-  make it back.
-- **`pose()` over live WebRTC**: full round trip to a modelled terminal verdict.
-- **The base sign convention**: +angular turns the robot left.
+- Link-mode `lan` detection, which never calls a VPN or tunnel path "lan".
+- `estop_confirmed()`: fast confirmation on a healthy channel, and a raise when the latch
+  report cannot make it back.
+- `pose()` to a terminal verdict.
+- The base sign convention: +angular turns the robot left.
 
-Not yet verified against hardware:
+Not yet verified on hardware:
 
-- `frames(track_timeout=)` and the stream shutdown wake-up are unit-tested against the
-  mock only.
-- **Named navigation and the LiDAR/IMU streams (1.1.0).** Conformance-validated against
-  `nori-protocol` and exercised end-to-end against `MockRobot`, but no goal has been driven
-  on a robot through this SDK. The robot-side gate that matters most — the software E-stop
-  refusing a start and cancelling an active goal — is verified only in the gateway's own
-  off-Pi tests. Treat `navigate_to_waypoint()` as unproven on hardware until that changes,
-  and keep a physical E-stop within reach.
-- **The map, places by pose and `navigate_to_pose()` (1.2.0).** The same standing:
-  conformance-validated and exercised against `MockRobot`, whose room and placement rule
-  mirror the robot's, but never run against a robot through this SDK.
+- `frames(track_timeout=)` and the stream shutdown wake-up.
+- Named navigation, the LiDAR and IMU streams, the map, places by pose and
+  `navigate_to_pose()`. All are conformance-validated and exercised against `MockRobot`,
+  but no goal has been driven on a robot through this SDK. Keep a physical E-stop within
+  reach.
 
-Planned next (committed direction, no dates):
+Planned:
 
-- **Gym-style env wrapper** — observation/action spaces built from the descriptor;
-  mock-backed so it runs in CI, and open to any session-shaped backend (real, mock, sim).
-- **Policy runner** — `run_policy(fn, hz=...)` that owns keepalives, health checks,
-  clean stop and estop-on-exception, so unattended runs don't hand-roll them.
-- **A small CLI** — `nori doctor` (connection diagnostics: room, ICE path, VPN/tunnel
-  detection, link health) plus connect/snapshot/drive conveniences.
-- **Auto-reconnecting sessions** — survive robot restarts and network blips, with
-  link-quality metrics exposed as first-class properties.
+- A Gym-style environment wrapper built from the descriptor.
+- A policy runner that owns keepalives, health checks, clean stop and E-stop on exception.
+- A small CLI for connection diagnostics.
+- Auto-reconnecting sessions.
 
-Not built yet:
+Not built:
 
-- Adaptive bitrate; per-camera decode helpers beyond `snapshot(role=...)`
-- Two-way audio (`call` verbs are in the vocabulary, not in the session)
-- A synchronous facade for scripts that don't want an event loop
-- VR mapping, the robot-ops/agent-tool manifest, the 3D model helpers — TS-only for now
-- Nickname / robot-list / REST: deliberately absent, exactly as in the TS SDK. Those live in
-  the app and backend, and the robot's gateway owns its own nickname courier.
+- Adaptive bitrate, and per-camera decode helpers beyond `snapshot(role=...)`.
+- Two-way audio (`call` verbs are in the vocabulary, not in the session).
+- A synchronous facade.
+- VR mapping, the agent-tool manifest and the 3D model helpers, which are TypeScript-only.
+- Robot nicknames, robot lists and REST calls, which live in the app and backend.
 
 ## Development
 
