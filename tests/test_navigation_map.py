@@ -689,7 +689,7 @@ async def test_what_the_robot_would_refuse_is_refused_before_it_is_sent():
 
 
 async def test_a_lost_start_still_tells_the_caller_which_goal_it_was():
-    from tests.test_navigation_sensors import SilentNavigation
+    from test_navigation_sensors import SilentNavigation
 
     double = SilentNavigation()
     async with mock_session(double) as robot:
