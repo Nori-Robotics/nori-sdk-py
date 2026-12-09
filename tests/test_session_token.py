@@ -60,7 +60,7 @@ def test_stop_sends_bye_with_the_offers_token():
 
     t = RemoteTeleop.__new__(RemoteTeleop)
     t._stopped = False; t._tasks = []; t._stream_queues = []; t._navigation_waiters = {}; t._navigation_goal_waiters = {}
-    t._sensor_waiters = {}; t._pc = None; t._control = None; t._session_token = "tok-A"
+    t._sensor_waiters = {}; t._map_waiters = {}; t._pc = None; t._control = None; t._session_token = "tok-A"
     t._connected = asyncio.Event(); t._ready = asyncio.Event(); t._signaling = Sig()
     t._set_phase = lambda *a, **k: None
 

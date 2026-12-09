@@ -41,6 +41,9 @@ from .signaling import (
     SignalingTransport,
 )
 from .types import (
+    MAP_FREE,
+    MAP_OCCUPIED,
+    MAP_UNKNOWN,
     RECOVERY_ERROR_CODES,
     TERMINAL_ACTION_STATES,
     TERMINAL_NAVIGATION_STATES,
@@ -51,6 +54,9 @@ from .types import (
     DaemonStatus,
     ImuSample,
     LidarScan,
+    MapPoint,
+    MapPose,
+    NavigationMap,
     NavigationState,
     NavigationStatus,
     Perception,
@@ -111,6 +117,9 @@ def __dir__() -> list[str]:
 
 
 __all__ = [
+    "MAP_FREE",
+    "MAP_OCCUPIED",
+    "MAP_UNKNOWN",
     "NORI_PROTOCOL_VERSION",
     "RECOVERY_ERROR_CODES",
     "TERMINAL_ACTION_STATES",
@@ -125,7 +134,10 @@ __all__ = [
     "IcePayload",
     "ImuSample",
     "LidarScan",
+    "MapPoint",
+    "MapPose",
     "NackPayload",
+    "NavigationMap",
     "NavigationState",
     "NavigationStatus",
     "Perception",

@@ -75,13 +75,15 @@ async def test_reusing_a_name_replaces_rather_than_duplicating():
 
 
 async def test_a_refusal_is_returned_not_raised():
-    """ "waypoint not found" is an ordinary answer to inspect, not an exception — the same
-    call that refuses here succeeds once the waypoint exists."""
+    """An unknown place is an ordinary answer to inspect, not an exception — the same call
+    that refuses here succeeds once the waypoint exists. From idle the robot records the
+    trip as failed under its goal id; it is never reported as under way."""
     async with mock_session() as robot:
         await robot.wait_ready()
         refused = await robot.navigate_to_waypoint("nowhere")
         assert refused.ok is False
-        assert refused.error == "waypoint not found"
+        assert refused.error == "no place named 'nowhere' exists on the active map"
+        assert refused.state == "failed" and refused.active is False and refused.goal_id
 
 
 async def test_a_latched_robot_refuses_to_start_a_goal():

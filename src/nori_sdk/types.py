@@ -30,6 +30,8 @@ manufacture a state the robot never reported.
 from __future__ import annotations
 
 import math
+import struct
+import zlib
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -747,6 +749,9 @@ class ConnectStatus:
 # `failed`, which is a goal that was attempted and did not finish.
 NavigationState = Literal[
     "idle",
+    # Accepted, and the robot is starting navigation or finding itself on the map before
+    # it moves. Not terminal.
+    "preparing",
     "starting",
     "navigating",
     "canceling",
@@ -763,12 +768,204 @@ TERMINAL_NAVIGATION_STATES: frozenset[str] = frozenset(
 )
 
 
+# How the robot marks a pose it accepted but moved (nori_navigation ADJUSTED_SAVE_PREFIX).
+_ADJUSTED_PREFIX = "adjusted: "
+
+# The three values of a saved map's image (NavigationMap.rows()).
+MAP_OCCUPIED = 0
+MAP_UNKNOWN = 128
+MAP_FREE = 255
+
+
+@dataclass(frozen=True)
+class MapPoint:
+    """A pose on the robot's saved map: metres and radians in the map's frame. x runs to the
+    right and y UP on the map image; yaw is counter-clockwise from +x."""
+
+    x: float = 0.0
+    y: float = 0.0
+    yaw: float = 0.0
+
+    @classmethod
+    def from_wire(cls, obj: Any) -> MapPoint | None:
+        if not isinstance(obj, dict):
+            return None
+        x, y, yaw = _f(obj, "x"), _f(obj, "y"), _f(obj, "yaw")
+        if x is None or y is None or yaw is None:
+            return None
+        return cls(x=x, y=y, yaw=yaw)
+
+
 @dataclass(frozen=True)
 class WaypointSummary:
-    """One saved destination on the robot's active map."""
+    """One saved destination on the robot's active map.
+
+    `pose`, `source` and `verified` are present on robots that advertise the
+    `navigation_map` capability and None otherwise. `source` says how the pose was captured:
+    "driven" (the robot stood there), "exploration" (labelled while mapping) or "placed" (set
+    on the map by a client). `verified` turns True once the robot has reached it."""
 
     name: str = ""
     saved_at_unix: float = 0.0
+    pose: MapPoint | None = None
+    source: str | None = None
+    verified: bool | None = None
+
+    @classmethod
+    def from_wire(cls, obj: Any) -> WaypointSummary | None:
+        if not isinstance(obj, dict):
+            return None
+        name, saved = _s(obj, "name"), _f(obj, "saved_at_unix")
+        if not name or saved is None:
+            return None
+        return cls(
+            name=name,
+            saved_at_unix=saved,
+            pose=MapPoint.from_wire(obj),
+            source=_s(obj, "source") or None,
+            verified=_ob(obj, "verified"),
+        )
+
+
+@dataclass(frozen=True)
+class NavigationMap:
+    """The robot's saved map, as fetched by `RemoteTeleop.get_navigation_map()`.
+
+    `png` is an 8-bit greyscale PNG with exactly three values: MAP_OCCUPIED (0), MAP_FREE
+    (255) and MAP_UNKNOWN (128). Row 0 of the image is the TOP of the map (largest y).
+    (`origin_x`, `origin_y`) is the map-frame position of the image's bottom-left corner.
+    Waypoints, goal poses and the robot's map pose are all in this same frame."""
+
+    map_sha256: str = ""
+    width: int = 0
+    height: int = 0
+    resolution: float = 0.0
+    origin_x: float = 0.0
+    origin_y: float = 0.0
+    # Kept out of the repr: printing a map would otherwise dump the whole image.
+    png: bytes = field(default=b"", repr=False)
+
+    def to_pixel(self, x: float, y: float) -> tuple[float, float]:
+        """Where a map-frame point falls on the image, for DRAWING: fractional (column,
+        row) from the image's top-left corner, row increasing DOWNWARD. To ask which cell
+        a point is in, use to_cell(): flooring this is wrong for a point exactly on a grid
+        line."""
+        return (
+            (x - self.origin_x) / self.resolution,
+            self.height - (y - self.origin_y) / self.resolution,
+        )
+
+    def to_map(self, px: float, py: float) -> tuple[float, float]:
+        """The map-frame point under a fractional image pixel (the inverse of to_pixel)."""
+        return (
+            self.origin_x + px * self.resolution,
+            self.origin_y + (self.height - py) * self.resolution,
+        )
+
+    def to_cell(self, x: float, y: float) -> tuple[int, int] | None:
+        """The image cell (column, row) a map-frame point is in, or None off the image.
+
+        This is the ROBOT's rule: a point exactly on a grid line belongs to the cell above
+        and to the right of it, so the bottom and left edges of the map are on it and the
+        top and right edges are not."""
+        if self.resolution <= 0.0 or not (math.isfinite(x) and math.isfinite(y)):
+            return None
+        column = math.floor((x - self.origin_x) / self.resolution)
+        up = math.floor((y - self.origin_y) / self.resolution)
+        if not (0 <= column < self.width and 0 <= up < self.height):
+            return None
+        return column, self.height - 1 - up
+
+    def contains(self, x: float, y: float) -> bool:
+        """True when a map-frame point lies on the image (by the robot's rule, to_cell)."""
+        return self.to_cell(x, y) is not None
+
+    def rows(self) -> tuple[bytes, ...]:
+        """The image as `height` rows of `width` bytes, top row first.
+
+        Stdlib only. It reads 8-bit greyscale, non-interlaced PNGs of exactly this map's
+        size (what robots send) and raises ValueError on anything else, including a
+        truncated or oversized image, rather than guessing. It never inflates more than
+        the declared size needs."""
+        data = self.png
+        if data[:8] != b"\x89PNG\r\n\x1a\n":
+            raise ValueError("not a PNG")
+        position, header, parts = 8, b"", []
+        while position + 12 <= len(data):
+            (length,) = struct.unpack(">I", data[position : position + 4])
+            kind = data[position + 4 : position + 8]
+            if position + 12 + length > len(data):
+                raise ValueError("PNG is truncated")
+            chunk = data[position + 8 : position + 8 + length]
+            if kind == b"IHDR":
+                header = chunk
+            elif kind == b"IDAT":
+                parts.append(chunk)
+            elif kind == b"IEND":
+                break
+            position += 12 + length
+        if len(header) < 13:
+            raise ValueError("PNG has no header")
+        width, height, depth, colour, _, _, interlace = struct.unpack(">IIBBBBB", header[:13])
+        if (depth, colour, interlace) != (8, 0, 0):
+            raise ValueError("only 8-bit greyscale, non-interlaced PNGs are supported")
+        if (width, height) != (self.width, self.height) or width < 1 or height < 1:
+            raise ValueError(
+                f"PNG is {width}x{height}, but the map says {self.width}x{self.height}"
+            )
+        stride = width + 1
+        expected = stride * height
+        # Bounded: an image that claims to be small cannot make this allocate more than
+        # one byte past what that size needs.
+        inflater = zlib.decompressobj()
+        try:
+            raw = inflater.decompress(b"".join(parts), expected + 1)
+        except zlib.error as error:
+            raise ValueError(f"PNG data is corrupt: {error}") from None
+        if len(raw) != expected or inflater.unconsumed_tail:
+            raise ValueError("PNG data does not match its size")
+        rows: list[bytes] = []
+        previous = bytes(width)
+        for row in range(height):
+            kind = raw[row * stride]
+            line = bytearray(raw[row * stride + 1 : (row + 1) * stride])
+            # The five PNG scanline filters, for one byte per pixel.
+            if kind == 1:
+                for i in range(1, width):
+                    line[i] = (line[i] + line[i - 1]) & 0xFF
+            elif kind == 2:
+                for i in range(width):
+                    line[i] = (line[i] + previous[i]) & 0xFF
+            elif kind == 3:
+                for i in range(width):
+                    left = line[i - 1] if i else 0
+                    line[i] = (line[i] + ((left + previous[i]) >> 1)) & 0xFF
+            elif kind == 4:
+                for i in range(width):
+                    left = line[i - 1] if i else 0
+                    up = previous[i]
+                    corner = previous[i - 1] if i else 0
+                    estimate = left + up - corner
+                    nearest = min(
+                        (abs(estimate - left), 0, left),
+                        (abs(estimate - up), 1, up),
+                        (abs(estimate - corner), 2, corner),
+                    )[2]
+                    line[i] = (line[i] + nearest) & 0xFF
+            elif kind != 0:
+                raise ValueError(f"PNG scanline filter {kind} is not valid")
+            previous = bytes(line)
+            rows.append(previous)
+        return tuple(rows)
+
+    def value_at(self, x: float, y: float) -> int:
+        """MAP_OCCUPIED, MAP_FREE or MAP_UNKNOWN at a map-frame point (unknown off the
+        image), by the robot's cell rule. Decodes the image each call: keep `rows()` and
+        index it with `to_cell()` if you ask repeatedly."""
+        cell = self.to_cell(x, y)
+        if cell is None:
+            return MAP_UNKNOWN
+        return self.rows()[cell[1]][cell[0]]
 
 
 @dataclass(frozen=True)
@@ -802,6 +999,19 @@ class NavigationStatus:
     replaced: bool | None = None
     deleted: bool | None = None
     waypoints: tuple[WaypointSummary, ...] | None = None
+    # The waypoint as the robot STORED it, on the reply to remember_waypoint_at(),
+    # move_waypoint() and rename_waypoint(). Its pose can differ slightly from the one
+    # requested when the robot moved it clear of an obstacle: see `adjusted`.
+    waypoint: WaypointSummary | None = None
+    # True when the robot ACCEPTED a pose (`ok` is True) but moved it a short distance to
+    # keep clear of obstacles. `note` says how far ("moved 0.08 m to keep clear of
+    # obstacles") and `waypoint` or `goal_pose` carries the pose it used. `error` is None
+    # then: on these replies it means a failure and nothing else.
+    adjusted: bool = False
+    note: str | None = None
+    # Where the current or last trip is headed on the saved map, after the robot placed it.
+    # For a trip to a point (navigate_to_pose) `name` is None.
+    goal_pose: MapPoint | None = None
 
     @property
     def terminal(self) -> bool:
@@ -822,17 +1032,23 @@ class NavigationStatus:
         if isinstance(listed, list):
             found: list[WaypointSummary] = []
             for item in listed:
-                if not isinstance(item, dict):
-                    continue
-                name = _s(item, "name")
-                saved = _f(item, "saved_at_unix")
-                if name and saved is not None:
-                    found.append(WaypointSummary(name=name, saved_at_unix=saved))
+                summary = WaypointSummary.from_wire(item)
+                if summary is not None:
+                    found.append(summary)
             waypoints = tuple(found)
+        ok = obj.get("ok") is True
+        error = _s(obj, "error") or None
+        # On an accepted request the robot uses the error text for one thing only: to say
+        # it moved a pose clear of an obstacle. Lift that out, so `error` always means a
+        # failure and a caller never has to match on its wording.
+        adjusted = bool(ok and error and error.startswith(_ADJUSTED_PREFIX))
+        note = error[len(_ADJUSTED_PREFIX):] if adjusted and error else None
         return cls(
-            ok=obj.get("ok") is True,
+            ok=ok,
             state=state,
             active=obj.get("active") is True,
+            adjusted=adjusted,
+            note=note,
             request_id=_s(obj, "request_id"),
             goal_id=_s(obj, "goal_id"),
             name=_s(obj, "name") or None,
@@ -841,10 +1057,12 @@ class NavigationStatus:
             estimated_time_remaining_s=_f(obj, "estimated_time_remaining_s"),
             number_of_recoveries=_oi(obj, "number_of_recoveries"),
             error_code=_oi(obj, "error_code"),
-            error=_s(obj, "error") or None,
+            error=None if adjusted else error,
             replaced=_ob(obj, "replaced"),
             deleted=_ob(obj, "deleted"),
             waypoints=waypoints,
+            waypoint=WaypointSummary.from_wire(obj.get("waypoint")),
+            goal_pose=MapPoint.from_wire(obj.get("goal_pose")),
         )
 
 
@@ -881,6 +1099,11 @@ class SensorStreamStatus:
     lidar_max_points: int = 360
     lidar_available: bool = False
     imu_available: bool = False
+    # Present on robots that advertise `navigation_map`. `pose_available` is True when a map
+    # pose arrived from the robot's navigation in the last two seconds; it is always False
+    # while pose_hz is 0, because the robot works its pose out only while a client asks.
+    pose_hz: float | None = None
+    pose_available: bool | None = None
     error: str | None = None
 
     @classmethod
@@ -893,7 +1116,38 @@ class SensorStreamStatus:
             lidar_max_points=_i(obj, "lidar_max_points", 360),
             lidar_available=obj.get("lidar_available") is True,
             imu_available=obj.get("imu_available") is True,
+            pose_hz=_f(obj, "pose_hz"),
+            pose_available=_ob(obj, "pose_available"),
             error=_s(obj, "error") or None,
+        )
+
+
+@dataclass(frozen=True)
+class MapPose:
+    """A `map_pose` frame: the robot's pose on its saved map.
+
+    Sent only while the robot is localized on that map, at the rate asked for with
+    `configure_sensor_streams(pose_hz=...)`. Silence means "not localized now" (navigation
+    is not running, or the robot is building a new map), not "standing still". Draw it only
+    on the map whose fingerprint is `map_sha256`."""
+
+    stamp: RosStamp = field(default_factory=RosStamp)
+    map_sha256: str = ""
+    x: float = 0.0
+    y: float = 0.0
+    yaw: float = 0.0
+
+    @classmethod
+    def from_wire(cls, obj: dict[str, Any]) -> MapPose | None:
+        """None for a frame missing its pose or its map: a pose defaulted to (0, 0, 0)
+        would draw the robot at the map's origin."""
+        x, y, yaw, sha = _f(obj, "x"), _f(obj, "y"), _f(obj, "yaw"), _s(obj, "map_sha256")
+        if x is None or y is None or yaw is None or not sha:
+            return None
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
+            return None
+        return cls(
+            stamp=RosStamp.from_wire(obj.get("stamp")), map_sha256=sha, x=x, y=y, yaw=yaw
         )
 
 
@@ -977,6 +1231,9 @@ class ImuSample:
 
 
 __all__ = [
+    "MAP_FREE",
+    "MAP_OCCUPIED",
+    "MAP_UNKNOWN",
     "RECOVERY_ERROR_CODES",
     "TERMINAL_ACTION_STATES",
     "TERMINAL_NAVIGATION_STATES",
@@ -992,6 +1249,9 @@ __all__ = [
     "JogScale",
     "LidarScan",
     "LinkMode",
+    "MapPoint",
+    "MapPose",
+    "NavigationMap",
     "NavigationState",
     "NavigationStatus",
     "Perception",
