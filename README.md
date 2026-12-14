@@ -114,10 +114,11 @@ suite uses and `mock_session()` exists to replace.
 | **State** (properties) | `status` · `info` · `telemetry` · `daemon_status` · `camera_layout` · `is_connected` |
 | **Motion** | `jog(payload, duration=)` · `set_jog(payload)` · `stop_jog()` · `action(targets, wait=)` · `pose(side, position_m, orientation_xyzw=, wait=)` |
 | **Safety** | `estop()` · `estop_confirmed(timeout=)` · `reset_latch()` · `reset_arm(arm)` |
-| **Recording** | `record(verb, task=)` |
+| **Recording** | `record(verb, task=)` · `record_confirmed(verb, task=, episode_id=, review_required=)` (A3, correlated) |
 | **Navigation** | `list_waypoints()` · `remember_waypoint(name)` · `delete_waypoint(name)` · `navigate_to_waypoint(name)` · `navigate_to_pose(x, y, map_sha256, yaw=)` · `cancel_navigation()` · `await_navigation(goal_id)` · `get_navigation_status()` |
 | **Map** | `get_navigation_map()` · `remember_waypoint_at()` · `move_waypoint()` · `rename_waypoint()` |
 | **Sensors** | `configure_sensor_streams(lidar_hz=, imu_hz=, pose_hz=)` · `get_sensor_stream_status()` |
+| **Sound** | `play_sound(url, sound_id=, gain=) -> SoundStatus` (capability `play_sound`) |
 | **Video** | `set_video_bitrate(kbps)` · `set_video_paused(bool)` · `frames()` · `snapshot(role=)` |
 | **Events** | `on(kind, cb) -> unsubscribe` · `stream(kind)` |
 

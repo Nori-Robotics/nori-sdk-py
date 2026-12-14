@@ -34,6 +34,7 @@ from .types import (
     RobotError,
     RobotInfo,
     SensorStreamStatus,
+    SoundStatus,
     Telemetry,
 )
 
@@ -49,9 +50,11 @@ INBOUND_KINDS = frozenset(
         "policy_stream_status",
         "navigation_status",
         "sensor_stream_status",
+        "sound_status",
         "lidar_scan",
         "imu",
         "navigation_map",
+        "frame",
         "map_pose",
         "perception",
         "error",
@@ -72,6 +75,7 @@ OUTBOUND_KINDS = frozenset(
         "call",
         "navigation",
         "sensor_stream",
+        "play_sound",
     }
 )
 
@@ -260,11 +264,16 @@ def video_state(paused: bool) -> dict[str, Any]:
 def video_bitrate(kbps: int) -> dict[str, Any]:
     """Target encoder bitrate. Intercepted by the robot's WebRTC bridge — it never reaches
     the motion daemon. The robot applies its own thermal/load ceiling on top."""
-    return {"type": "video", "bitrate": int(kbps)}
+    bitrate = int(kbps)
+    if bitrate <= 0:
+        raise ValueError("video bitrate must be a positive number of kbps")
+    return {"type": "video", "bitrate": bitrate}
 
 
 def video_quality(quality: str) -> dict[str, Any]:
     """Named quality preset ("low" | "normal")."""
+    if quality not in ("low", "normal"):
+        raise ValueError(f"video quality must be 'low' or 'normal', not {quality!r}")
     return {"type": "video", "quality": quality}
 
 
@@ -273,6 +282,8 @@ def link(mode: str) -> dict[str, Any]:
     (LAN 150/500 ms vs WAN 300/1000 ms), so reporting "lan" on a WAN link gives you a
     tighter dead-man window than your latency can hold. RemoteTeleop derives it from the
     selected ICE candidate pair; only override if you know better."""
+    if mode not in ("lan", "wan"):
+        raise ValueError(f"link mode must be 'lan' or 'wan', not {mode!r}")
     return {"type": "link", "mode": mode}
 
 
@@ -285,10 +296,28 @@ def frame(camera: str, request_id: str, want: list[int] | None = None) -> dict[s
     return out
 
 
+# The spec's bounds (schema/session/record.json); the robot revalidates them.
+RECORD_MAX_TAGS = 8
+RECORD_TAG_MAX_CHARS = 64
+RECORD_NOTES_MAX_CHARS = 2000
+
+
 def record(action: RecordVerb, task: str = "", **extra: Any) -> dict[str, Any]:
     """Dataset recording verbs. Every verb draws exactly one `record_status` reply, so a
     client can await each one. Order is session_start -> episode_start -> episode_stop
-    (or episode_discard) -> ... -> session_end."""
+    (or episode_discard) -> ... -> session_end. Raises ValueError for tags or notes the
+    robot would refuse."""
+    tags = extra.get("tags")
+    if tags is not None:
+        if len(tags) > RECORD_MAX_TAGS:
+            raise ValueError(f"at most {RECORD_MAX_TAGS} record tags")
+        if any(not isinstance(t, str) or not 1 <= len(t) <= RECORD_TAG_MAX_CHARS for t in tags):
+            raise ValueError(f"each record tag must be 1-{RECORD_TAG_MAX_CHARS} characters")
+    notes = extra.get("notes")
+    if notes is not None and len(notes) > RECORD_NOTES_MAX_CHARS:
+        raise ValueError(f"record notes are at most {RECORD_NOTES_MAX_CHARS} characters")
+    if action in ("episode_keep", "episode_reject") and not extra.get("episode_id"):
+        raise ValueError(f"record {action!r} needs an episode_id")
     frame: dict[str, Any] = {"type": "record", "action": action}
     if task:
         frame["task"] = task
@@ -298,9 +327,18 @@ def record(action: RecordVerb, task: str = "", **extra: Any) -> dict[str, Any]:
 
 def policy_stream(action: str, **extra: Any) -> dict[str, Any]:
     """Drive the robot's policy streamer (start/stop/status)."""
+    if action not in ("start", "stop", "status"):
+        raise ValueError(f"policy_stream action must be start, stop or status, not {action!r}")
+    dest = extra.get("dest")
+    if dest is not None and dest not in ("laptop", "cloud"):
+        raise ValueError(f"policy_stream dest must be 'laptop' or 'cloud', not {dest!r}")
     frame: dict[str, Any] = {"type": "policy_stream", "action": action}
     frame.update(extra)
     return frame
+
+
+# The spec's bound on a waypoint name (schema/session/navigation.json).
+NAVIGATION_NAME_MAX_CHARS = 100
 
 
 def navigation(
@@ -324,6 +362,11 @@ def navigation(
     fingerprint of the map they were placed on (the robot refuses a pose placed on a map that
     is no longer active). `expected_saved_at_unix` makes an edit conditional on the waypoint
     being unchanged since the caller last saw it."""
+    for label, value in (("name", name), ("new_name", new_name)):
+        if value is not None and not 1 <= len(value) <= NAVIGATION_NAME_MAX_CHARS:
+            raise ValueError(
+                f"navigation {label} must be 1-{NAVIGATION_NAME_MAX_CHARS} characters"
+            )
     frame: dict[str, Any] = {
         "type": "navigation",
         "request_id": request_id,
@@ -376,10 +419,35 @@ def sensor_stream(
     return frame
 
 
+def play_sound(
+    request_id: str, url: str, *, sound_id: str = "", gain: float = 1.0
+) -> dict[str, Any]:
+    """Play one sound-library clip on the robot speaker (capability `play_sound`). `url` is
+    the backend's short-lived presigned link (GET /sounds/{id}/url); the robot downloads and
+    plays it. `gain` is 0 to 1; the robot clamps it either way. Raises ValueError for a
+    link the robot would refuse or a gain outside 0-1."""
+    if not url.startswith("https://"):
+        raise ValueError("play_sound needs an https:// link (the backend's presigned clip URL)")
+    if not 0.0 <= gain <= 1.0:  # also false for NaN
+        raise ValueError(f"play_sound gain must be between 0 and 1, not {gain!r}")
+    return {
+        "type": "play_sound",
+        "request_id": request_id,
+        "url": url,
+        "sound_id": sound_id,
+        "gain": gain,
+    }
+
+
 def call(
     state: str | None = None, mic_muted: bool | None = None, clip: bool = False
 ) -> dict[str, Any]:
-    """Two-way audio call control. Intercepted by the robot's bridge like `video`."""
+    """Two-way audio call control. Intercepted by the robot's bridge like `video`. Needs a
+    `state` or `mic_muted`: `clip` alone is not a call frame."""
+    if state is not None and state not in ("join", "leave"):
+        raise ValueError(f"call state must be 'join' or 'leave', not {state!r}")
+    if state is None and mic_muted is None:
+        raise ValueError("a call frame needs a state or mic_muted")
     frame: dict[str, Any] = {"type": "call"}
     if state is not None:
         frame["state"] = state
@@ -409,6 +477,7 @@ Inbound = (
     | PolicyStreamStatus
     | NavigationStatus
     | SensorStreamStatus
+    | SoundStatus
     | LidarScan
     | ImuSample
     | MapPose
@@ -456,6 +525,8 @@ def decode(raw: str | bytes) -> tuple[str, Inbound | None, dict[str, Any]]:
         parsed = NavigationStatus.from_wire(obj)
     elif kind == "sensor_stream_status":
         parsed = SensorStreamStatus.from_wire(obj)
+    elif kind == "sound_status":
+        parsed = SoundStatus.from_wire(obj)
     elif kind == "lidar_scan":
         parsed = LidarScan.from_wire(obj)
     elif kind == "imu":
@@ -476,8 +547,12 @@ __all__ = [
     "DESTRUCTIVE_RECORD_VERBS",
     "INBOUND_KINDS",
     "MOVING_NAVIGATION_ACTIONS",
+    "NAVIGATION_NAME_MAX_CHARS",
     "OUTBOUND_KINDS",
     "POSE_FRAME",
+    "RECORD_MAX_TAGS",
+    "RECORD_NOTES_MAX_CHARS",
+    "RECORD_TAG_MAX_CHARS",
     "Action",
     "CommandName",
     "Inbound",
@@ -498,6 +573,7 @@ __all__ = [
     "frame",
     "link",
     "navigation",
+    "play_sound",
     "policy_stream",
     "record",
     "sensor_stream",

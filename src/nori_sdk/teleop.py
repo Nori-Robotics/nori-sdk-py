@@ -74,6 +74,7 @@ from .types import (
     RecordState,
     RobotInfo,
     SensorStreamStatus,
+    SoundStatus,
     Telemetry,
 )
 from .version import NORI_PROTOCOL_VERSION
@@ -233,6 +234,13 @@ class RemoteTeleop:
         self._listeners: dict[str, list[Callable[[Any], Any]]] = {}
         self._pending_actions: dict[str, asyncio.Future[ActionStatus]] = {}
         self._record_waiters: list[asyncio.Future[RecordState]] = []
+        # request_id -> the record_confirmed() call awaiting exactly that echo.
+        self._record_confirmed: dict[str, asyncio.Future[RecordState]] = {}
+        # Whether this robot echoes request_id on record_status: None until a reply shows
+        # it. Resending a record verb is safe ONLY on a robot that dedupes by id; on one that
+        # does not (L2, older A3) every resend runs the verb again (discard_last destroys
+        # another session each time), so record_confirmed() resends only once this is True.
+        self._record_correlates: bool | None = None
         self._policy_waiters: list[asyncio.Future[PolicyStreamStatus]] = []
         self._navigation: NavigationStatus | None = None
         self._navigation_waiters: dict[str, asyncio.Future[NavigationStatus]] = {}
@@ -243,6 +251,7 @@ class RemoteTeleop:
         self._navigation_finished: OrderedDict[str, NavigationStatus] = OrderedDict()
         self._sensors: SensorStreamStatus | None = None
         self._sensor_waiters: dict[str, asyncio.Future[SensorStreamStatus]] = {}
+        self._sound_waiters: dict[str, asyncio.Future[SoundStatus]] = {}
         self._frame_waiters: dict[str, dict[str, Any]] = {}   # request_id -> {"chunks", "n", "error", "event"}
         self._lidar: LidarScan | None = None
         self._imu: ImuSample | None = None
@@ -334,6 +343,17 @@ class RemoteTeleop:
             if not sensor_waiter.done():
                 sensor_waiter.set_exception(RobotUnreachable("sensor stream session closed"))
         self._sensor_waiters.clear()
+        for sound_waiter in list(self._sound_waiters.values()):
+            if not sound_waiter.done():
+                sound_waiter.set_exception(RobotUnreachable("sound playback session closed"))
+        self._sound_waiters.clear()
+        for record_waiter in list(self._record_confirmed.values()):
+            if not record_waiter.done():
+                record_waiter.set_exception(
+                    RobotUnreachable("recording session closed; query review_status to "
+                                     "recover the result")
+                )
+        self._record_confirmed.clear()
         for map_waiter in list(self._map_waiters.values()):
             map_waiter["closed"] = True
             map_waiter["event"].set()
@@ -855,8 +875,15 @@ class RemoteTeleop:
         (episode_stop) label the take; with no `outcome` the robot stores success, so a client
         that keeps failed takes must say so. A robot older than these fields ignores them.
 
-        Replies carry no correlation id, so this resolves the NEXT status frame — do not
-        issue record verbs concurrently from two tasks."""
+        This is the LEGACY, uncorrelated path that every robot understands: it sends no
+        request_id and resolves the NEXT uncorrelated status frame, so do not issue record
+        verbs concurrently from two tasks. On an A3 robot prefer `record_confirmed()`, which
+        correlates and retries; the review verbs (episode_keep / episode_reject) need it."""
+        if action in ("episode_keep", "episode_reject"):
+            raise TeleopError(
+                f"record {action!r} needs the episode_id and a correlated request: "
+                "use record_confirmed(action, episode_id=...)"
+            )
         extra: dict[str, Any] = {}
         if tags is not None:
             extra["tags"] = list(tags)
@@ -864,15 +891,86 @@ class RemoteTeleop:
             extra["outcome"] = outcome
         if notes is not None:
             extra["notes"] = notes
+        # Build first: a ValueError must not leave a waiter behind to steal the next reply.
+        frame = protocol.record(action, task, **extra)
         future: asyncio.Future[RecordState] = asyncio.get_running_loop().create_future()
         self._record_waiters.append(future)
-        self._send(protocol.record(action, task, **extra))
+        self._send(frame)
         try:
             state = await asyncio.wait_for(future, timeout)
         except TimeoutError:
             with contextlib.suppress(ValueError):
                 self._record_waiters.remove(future)
             raise TeleopError(f"no record_status for {action!r} within {timeout:.0f}s") from None
+        if not state.ok:
+            raise TeleopError(f"record {action!r} refused: {state.error or 'no reason given'}")
+        return state
+
+    async def record_confirmed(
+        self,
+        action: protocol.RecordVerb,
+        task: str = "",
+        timeout: float = 10.0,
+        *,
+        episode_id: str | None = None,
+        review_required: bool | None = None,
+        stereo: bool | None = None,
+        tags: Iterable[str] | None = None,
+        outcome: protocol.RecordOutcome | None = None,
+        notes: str | None = None,
+    ) -> RecordState:
+        """A correlated recording verb (A3 gateways): sent with a fresh request_id, resent with
+        the SAME id until the robot answers, and completed only by a reply that echoes it.
+
+        Use this for the opt-in review flow: `episode_start(review_required=True)` holds the
+        stopped take; `episode_keep` / `episode_reject` resolve it and need the `episode_id`
+        the robot returned. Check `review_supported` (from `review_status`) first. A robot
+        that does not echo request_ids (L2, older A3) never completes this: use `record()`.
+
+        Raises RobotUnreachable when no correlated reply arrives within `timeout` (query
+        review_status after reconnecting to recover the outcome) and TeleopError when the
+        robot refuses."""
+        if action in ("episode_keep", "episode_reject") and not episode_id:
+            raise TeleopError(f"record {action!r} needs the episode_id of the take")
+        if self._record_correlates is False:
+            raise TeleopError(
+                f"record_confirmed({action!r}): this robot does not echo request ids on "
+                "record_status; use record()"
+            )
+        self._require_connected(f"record_confirmed({action!r})")
+        extra: dict[str, Any] = {}
+        if episode_id is not None:
+            extra["episode_id"] = episode_id
+        if review_required is not None:
+            extra["review_required"] = review_required
+        if stereo is not None:
+            extra["stereo"] = stereo
+        if tags is not None:
+            extra["tags"] = list(tags)
+        if outcome is not None:
+            extra["outcome"] = outcome
+        if notes is not None:
+            extra["notes"] = notes
+        request_id = str(uuid.uuid4())
+        frame = protocol.record(action, task, request_id=request_id, **extra)
+        future: asyncio.Future[RecordState] = asyncio.get_running_loop().create_future()
+        self._record_confirmed[request_id] = future
+        try:
+            if not self._send(frame):
+                raise RobotUnreachable(f"record {action!r}: control channel is not open")
+            try:
+                if self._record_correlates:
+                    # Known to dedupe by id: resend the same frame until it is answered.
+                    state = await self._await_reply(future, frame, timeout)
+                else:
+                    # Not yet known: send once. A resend could run the verb twice.
+                    state = await asyncio.wait_for(asyncio.shield(future), timeout)
+            except TimeoutError:
+                raise RobotUnreachable(
+                    f"record {action!r}: no correlated reply within {timeout:.0f}s"
+                ) from None
+        finally:
+            self._record_confirmed.pop(request_id, None)
         if not state.ok:
             raise TeleopError(f"record {action!r} refused: {state.error or 'no reason given'}")
         return state
@@ -961,13 +1059,25 @@ class RemoteTeleop:
 
         Unlike record(), an `ok: false` reply is RETURNED rather than raised: for this verb a
         refusal is ordinary state a caller inspects (a stream that is not running answers
-        ok:false to "status" routinely), not an error."""
+        ok:false to "status" routinely), not an error.
+
+        Needs capability `policy_stream`. The A3 gateway does not implement the verb and does
+        not advertise it, so on A3 this raises TeleopError at once instead of waiting out the
+        timeout."""
+        info = self._info
+        if info is not None and info.supports("policy_stream") is False:
+            raise TeleopError(
+                f"policy_stream {action!r}: this robot does not advertise the policy_stream "
+                "capability"
+            )
         self._require_connected(f"policy_stream({action!r})")
+        # Build first: a ValueError must not leave a waiter behind to steal the next reply.
+        frame = protocol.policy_stream(action, **extra)
         future: asyncio.Future[PolicyStreamStatus] = (
             asyncio.get_running_loop().create_future()
         )
         self._policy_waiters.append(future)
-        self._send(protocol.policy_stream(action, **extra))
+        self._send(frame)
         try:
             return await asyncio.wait_for(future, timeout)
         except TimeoutError:
@@ -1582,6 +1692,40 @@ class RemoteTeleop:
         finally:
             self._sensor_waiters.pop(request_id, None)
 
+    async def play_sound(
+        self, url: str, sound_id: str = "", gain: float = 1.0, timeout: float = 40.0
+    ) -> SoundStatus:
+        """Play one clip from the operator's sound library on the robot speaker.
+
+        Get `url` from the backend first (GET /sounds/{id}/url, the normalised clip -- not
+        original=true): the robot downloads and plays it itself, from the backend's sounds
+        bucket only. Needs capability `play_sound` and an authorized private session.
+
+        Returns when the clip FINISHES, not when it starts, so `timeout` covers the robot's
+        30 s clip cap plus the download. One clip plays at a time: a newer play_sound
+        preempts this one, which then returns ok=False, error="preempted". A refusal also
+        returns ok=False with `error`; only a missing reply raises RobotUnreachable. Retries
+        reuse the request_id, so the robot never plays the clip twice."""
+        info = self._info
+        if info is not None and info.supports("play_sound") is False:
+            raise TeleopError("play_sound: this robot does not advertise the play_sound capability")
+        self._require_connected("play_sound()")
+        request_id = str(uuid.uuid4())
+        frame = protocol.play_sound(request_id, url, sound_id=sound_id, gain=gain)
+        future: asyncio.Future[SoundStatus] = asyncio.get_running_loop().create_future()
+        self._sound_waiters[request_id] = future
+        try:
+            if not self._send(frame):
+                raise RobotUnreachable("play_sound: control channel is not open")
+            try:
+                return await self._await_reply(future, frame, timeout)
+            except TimeoutError:
+                raise RobotUnreachable(
+                    f"play_sound: no reply within {timeout:.0f}s"
+                ) from None
+        finally:
+            self._sound_waiters.pop(request_id, None)
+
     @property
     def sensor_stream_status(self) -> SensorStreamStatus | None:
         """The last `sensor_stream_status` seen, or None if none has arrived."""
@@ -2049,10 +2193,30 @@ class RemoteTeleop:
                 action_future.set_result(parsed)
         elif kind == "record_status" and isinstance(parsed, RecordState):
             self._record_state = parsed
-            if self._record_waiters:
+            if parsed.request_id:
+                self._record_correlates = True
+                # A correlated reply completes only the request that sent its id. One with no
+                # waiter is this connection's own late reply (the call gave up first): it is
+                # still the robot's state and still reaches subscribers, it completes nothing.
+                confirmed = self._record_confirmed.pop(parsed.request_id, None)
+                if confirmed is not None and not confirmed.done():
+                    confirmed.set_result(parsed)
+            elif self._record_waiters:
                 record_future = self._record_waiters.pop(0)
                 if not record_future.done():
                     record_future.set_result(parsed)
+            elif self._record_confirmed:
+                # An uncorrelated answer while only correlated requests are pending: this
+                # robot does not echo request ids, so those requests can never complete.
+                # Fail them now (the verb ran once) and refuse record_confirmed() from here on.
+                self._record_correlates = False
+                for pending in list(self._record_confirmed.values()):
+                    if not pending.done():
+                        pending.set_exception(TeleopError(
+                            "this robot does not echo request ids on record_status; the "
+                            "verb ran once -- check record_state, and use record()"
+                        ))
+                self._record_confirmed.clear()
         elif kind == "perception" and isinstance(parsed, Perception):
             # Monotonic, not the frame's ts_ns: that is the ROBOT's clock, so differencing it
             # against ours would fold in clock skew and report nonsense staleness.
@@ -2101,6 +2265,10 @@ class RemoteTeleop:
             sensor_future = self._sensor_waiters.pop(parsed.request_id, None)
             if sensor_future is not None and not sensor_future.done():
                 sensor_future.set_result(parsed)
+        elif kind == "sound_status" and isinstance(parsed, SoundStatus):
+            sound_future = self._sound_waiters.pop(parsed.request_id, None)
+            if sound_future is not None and not sound_future.done():
+                sound_future.set_result(parsed)
         elif kind == "frame":
             self._ingest_frame_chunk(obj)
         elif kind == "lidar_scan" and isinstance(parsed, LidarScan):

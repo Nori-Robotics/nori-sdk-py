@@ -53,17 +53,13 @@ pytestmark = pytest.mark.skipif(
 
 FIXTURES = load_fixtures()
 
-# Robot -> client. Everything else is client -> robot.
-INBOUND_TYPES = {
-    "ack",
-    "telemetry",
-    "action_status",
-    "error",
-    "perception",
-    "camera_layout",
-    "daemon_status",
-    "record_status",
-    "policy_stream_status",
+# Inbound kinds that decode() deliberately does not parse frame by frame: the client
+# reassembles their chunks (teleop.py). Every other kind in protocol.INBOUND_KINDS must
+# parse. This replaces a hand-kept list that had fallen to 10 of 17 inbound kinds, so a
+# parser returning None passed for the other 7.
+REASSEMBLED = {
+    "navigation_map": "chunks reassembled by get_navigation_map()",
+    "frame": "chunks reassembled by snapshot() / frames()",
 }
 
 
@@ -71,7 +67,11 @@ def assert_valid(frame: dict) -> None:
     schema = load_schema(frame["type"])
     assert schema is not None, f"no schema for type={frame['type']!r}"
     errors = sorted(
-        jsonschema.Draft202012Validator(schema).iter_errors(frame), key=lambda e: list(e.path)
+        # Formats are assertions: a non-UUID request_id fails here as it does on the robot.
+        jsonschema.Draft202012Validator(
+            schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER
+        ).iter_errors(frame),
+        key=lambda e: list(e.path),
     )
     if errors:
         detail = "\n".join(
@@ -110,7 +110,7 @@ def test_every_golden_frame_decodes(name, frame):
     kind, parsed, raw = protocol.decode(json.dumps(frame))
     assert kind == frame["type"], f"{name}: decoded as {kind!r}"
     assert raw == frame, f"{name}: raw dict was altered during decode"
-    if kind in INBOUND_TYPES and kind in protocol.INBOUND_KINDS:
+    if kind in protocol.INBOUND_KINDS and kind not in REASSEMBLED:
         assert parsed is not None, f"{name}: modelled type produced no parsed object"
 
 
@@ -181,6 +181,12 @@ def test_call_validates():
 
 def test_policy_stream_validates():
     assert_valid(protocol.policy_stream("start", dest="laptop"))
+
+
+def test_play_sound_validates():
+    assert_valid(protocol.play_sound(
+        "6f1c2b0e-3d4a-4c5b-9e8f-7a6b5c4d3e2f",
+        "https://example.s3.amazonaws.com/sounds/a/b/clip.wav", sound_id="b", gain=0.8))
 
 
 def test_arm_jog_validates():

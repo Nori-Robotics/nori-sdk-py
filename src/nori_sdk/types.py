@@ -77,6 +77,19 @@ def _fd(obj: dict[str, Any], key: str, default: float = 0.0) -> float:
     return default if v is None else v
 
 
+def _int_or_none(obj: dict[str, Any], key: str) -> int | None:
+    v = obj.get(key)
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _int_map(obj: dict[str, Any], key: str) -> dict[str, int]:
+    v = obj.get(key)
+    if not isinstance(v, dict):
+        return {}
+    return {k: n for k, n in v.items()
+            if isinstance(k, str) and isinstance(n, int) and not isinstance(n, bool)}
+
+
 def _ob(obj: dict[str, Any], key: str) -> bool | None:
     v = obj.get(key)
     return v if isinstance(v, bool) else None
@@ -375,6 +388,19 @@ class Telemetry:
     # Joints the robot parked at a calibrated endpoint with high effort and no motion (the
     # gateway's limit-stall detector). Per frame: absent on the wire means none this frame.
     stalled: list[str] = field(default_factory=list)
+    # Battery state of charge, 0-100; None when the robot has no reading (or sends null).
+    battery_percent: float | None = None
+    # Cumulative motor-bus error count since the daemon started.
+    errors: int | None = None
+    # The robot's view of the control link: rx_gap_max_ms (worst gap between control
+    # frames), and on A3 seq_seen / seq_missed. {} when not sent.
+    link_stats: dict[str, int] = field(default_factory=dict)
+    # Raspberry Pi throttling bit field (vcgencmd get_throttled); None when not sent.
+    throttle_flags: int | None = None
+    robot_mic_live: bool | None = None
+    robot_local_mic_muted: bool | None = None
+    # The whole frame as received, for fields newer than this SDK.
+    raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_wire(cls, obj: dict[str, Any]) -> Telemetry:
@@ -398,6 +424,13 @@ class Telemetry:
             pi_temp_c=temp if temp and temp > 0 else None,
             stalled=[x for x in (obj.get("stalled") or []) if isinstance(x, str)]
             if isinstance(obj.get("stalled"), list) else [],
+            battery_percent=_f(obj, "battery_percent"),
+            errors=_int_or_none(obj, "errors"),
+            link_stats=_int_map(obj, "link_stats"),
+            throttle_flags=_int_or_none(obj, "throttle_flags"),
+            robot_mic_live=_ob(obj, "robot_mic_live"),
+            robot_local_mic_muted=_ob(obj, "robot_local_mic_muted"),
+            raw=dict(obj),
         )
 
 
@@ -417,6 +450,8 @@ class Alert:
     latched: bool | None = None
     joint: str | None = None
     ts_ns: int = 0
+    # Thermal alerts: the hottest servo's temperature, in degrees C.
+    hottest_c: float | None = None
 
     @classmethod
     def from_wire(cls, obj: dict[str, Any]) -> Alert | None:
@@ -432,6 +467,7 @@ class Alert:
             latched=obj.get("latched") if isinstance(obj.get("latched"), bool) else None,
             joint=_s(obj, "joint"),
             ts_ns=int(ts) if isinstance(ts, int) and not isinstance(ts, bool) else 0,
+            hottest_c=_f(obj, "hottest_c"),
         )
 
 
@@ -500,6 +536,17 @@ class DaemonStatus:
     # ownership is held, because torque is gone with the components: "armed"
     # would be a lie. Believe the flag, not the request.
     armed: bool | None = None
+    # A3: an operator asked to arm and has not since disarmed. True with armed False means
+    # arming is in progress or blocked; see activation / activation_detail.
+    arm_requested: bool | None = None
+    # A3: the motion stack's activation state ("arming", "active", "disarming",
+    # "inactive"; open set) and, when not active, why -- in operator words.
+    activation: str | None = None
+    activation_detail: str | None = None
+    # A3: "hardware" during a hardware E-STOP or a dropped component (armed is then False:
+    # release, then arm), with the operator-readable reason.
+    estop: str | None = None
+    estop_detail: str | None = None
 
     @property
     def online(self) -> bool:
@@ -525,6 +572,11 @@ class DaemonStatus:
             detail=_s(obj, "detail"),
             robot_local_mic_muted=mic if isinstance(mic, bool) else None,
             armed=armed if isinstance(armed, bool) else None,
+            arm_requested=_ob(obj, "arm_requested"),
+            activation=_s(obj, "activation"),
+            activation_detail=_s(obj, "activation_detail"),
+            estop=_s(obj, "estop"),
+            estop_detail=_s(obj, "estop_detail"),
         )
 
 
@@ -636,9 +688,23 @@ class RawFrame:
 
 
 @dataclass(frozen=True)
+class PendingReview:
+    """An A3 take held for an explicit Keep or Reject (`RecordState.pending_reviews`).
+    `decision` is set when a decision was started and interrupted: retry it as-is."""
+
+    episode_id: str
+    task: str
+    decision: str | None = None
+
+
+@dataclass(frozen=True)
 class RecordState:
-    """Reply to every `record` verb. `episode` is the robot's DISPLAY id ("episode-0001");
-    the on-disk UUID is internal and never crosses the wire."""
+    """Reply to every `record` verb.
+
+    `episode` is the robot's DISPLAY id ("episode-0001"). `episode_id` is the stable id of the
+    started / stopped / resolved episode on A3, which the review verbs (`episode_keep`,
+    `episode_reject`) need. `request_id` is echoed by A3 gateways for a correlated request
+    (`record_confirmed`); legacy replies have none."""
 
     ok: bool = False
     recording: bool = False
@@ -647,10 +713,38 @@ class RecordState:
     episode: str | None = None
     free_gb: float = 0.0
     error: str | None = None
+    request_id: str | None = None
+    episode_id: str | None = None
+    # True only when the robot's review service is up; None (absent) means do not assume it.
+    review_supported: bool | None = None
+    # Owned active capture restored by review_status; None if none.
+    active_review_episode_id: str | None = None
+    pending_reviews: tuple[PendingReview, ...] = ()
+    # A review-mode Stop with no payload removed the empty episode: do not offer Keep/Reject.
+    episode_removed: bool = False
+    # A3: echoed while a session opened with stereo capture is open, and only then.
+    stereo: bool | None = None
+    # L2: the session directory name. Absent on A3.
+    session: str | None = None
+    dropped_frames_est: dict[str, int] = field(default_factory=dict)
+    queue_drops: int | None = None
 
     @classmethod
     def from_wire(cls, obj: dict[str, Any]) -> RecordState:
         kept = obj.get("episodes_kept")
+        pending = obj.get("pending_reviews")
+        reviews = tuple(
+            PendingReview(
+                episode_id=p["episode_id"],
+                task=p["task"],
+                decision=p["decision"] if p.get("decision") in ("keep", "reject") else None,
+            )
+            for p in (pending if isinstance(pending, list) else [])
+            if isinstance(p, dict) and isinstance(p.get("episode_id"), str)
+            and isinstance(p.get("task"), str)
+        )
+        drops = obj.get("dropped_frames_est")
+        queue = obj.get("queue_drops")
         return cls(
             ok=bool(obj.get("ok")),
             recording=bool(obj.get("recording")),
@@ -659,6 +753,19 @@ class RecordState:
             episode=_s(obj, "episode"),
             free_gb=_f(obj, "free_gb") or 0.0,
             error=_s(obj, "error"),
+            request_id=_s(obj, "request_id") or None,
+            episode_id=_s(obj, "episode_id") or None,
+            review_supported=_ob(obj, "review_supported"),
+            active_review_episode_id=_s(obj, "active_review_episode_id") or None,
+            pending_reviews=reviews,
+            episode_removed=obj.get("episode_removed") is True,
+            stereo=_ob(obj, "stereo"),
+            session=_s(obj, "session"),
+            dropped_frames_est={
+                k: v for k, v in (drops.items() if isinstance(drops, dict) else [])
+                if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+            },
+            queue_drops=queue if isinstance(queue, int) and not isinstance(queue, bool) else None,
         )
 
 
@@ -706,6 +813,8 @@ class Perception:
     ts_ns: int = 0
     objects: list[dict[str, Any]] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
+    # Which camera / composite tile produced the detections, e.g. "front".
+    source: str | None = None
 
     @classmethod
     def from_wire(cls, obj: dict[str, Any]) -> Perception:
@@ -714,6 +823,7 @@ class Perception:
         return cls(
             ts_ns=int(ts) if isinstance(ts, int) and not isinstance(ts, bool) else 0,
             objects=[o for o in objs if isinstance(o, dict)] if isinstance(objs, list) else [],
+            source=_s(obj, "source"),
             raw=dict(obj),
         )
 
@@ -1123,6 +1233,30 @@ class SensorStreamStatus:
 
 
 @dataclass(frozen=True)
+class SoundStatus:
+    """Reply to `play_sound`: the robot's outcome for one clip, sent when the clip finished,
+    was preempted by a newer `play_sound`, or was refused.
+
+    `ok` is True only when the whole clip played. `duration_s` is the audio actually played
+    (0 when nothing did; less than the clip when preempted). `error` is a plain-words reason
+    on refusal, e.g. "preempted" -- show it, do not match on its text."""
+
+    ok: bool = False
+    request_id: str = ""
+    error: str | None = None
+    duration_s: float = 0.0
+
+    @classmethod
+    def from_wire(cls, obj: dict[str, Any]) -> SoundStatus:
+        return cls(
+            ok=obj.get("ok") is True,
+            request_id=_s(obj, "request_id") or "",
+            error=_s(obj, "error") or None,
+            duration_s=_fd(obj, "duration_s"),
+        )
+
+
+@dataclass(frozen=True)
 class MapPose:
     """A `map_pose` frame: the robot's pose on its saved map.
 
@@ -1254,6 +1388,7 @@ __all__ = [
     "NavigationMap",
     "NavigationState",
     "NavigationStatus",
+    "PendingReview",
     "Perception",
     "PolicyStreamStatus",
     "RawFrame",
@@ -1264,6 +1399,7 @@ __all__ = [
     "RosStamp",
     "SafetyState",
     "SensorStreamStatus",
+    "SoundStatus",
     "Telemetry",
     "WatchdogProfile",
     "WaypointSummary",

@@ -144,6 +144,10 @@ class MockRobot:
             else list((descriptor or {}).get("cameras", []) if descriptor else [])
         )
         self.online = online
+        # Arming (command arm / disarm): None until a client uses it, then reported on
+        # daemon_status like the A3 gateway.
+        self.armed: bool | None = None
+        self.arm_requested: bool | None = None
         self.cameras = cameras
         self.accepted = accepted
         self.protocol_version = protocol_version
@@ -163,6 +167,7 @@ class MockRobot:
             [
                 "task_jog", "pose_targets", "record", "named_navigation",
                 "sensor_streams", "navigation_map", "navigation_goal_pose",
+                "play_sound",
             ]
             if capabilities is None
             else list(capabilities)
@@ -200,6 +205,15 @@ class MockRobot:
         self._episode_counter = 0
         self._episodes_kept = 0
         self._open_episode = ""
+        # A3 review (record_confirmed): the open take's stable id, whether it was started
+        # with review_required, and the stopped takes awaiting Keep/Reject (id -> task).
+        self._open_episode_id = ""
+        self._open_review = False
+        self._task = ""
+        self._pending_reviews: OrderedDict[str, str] = OrderedDict()
+        # Correlated record replies, replayed for a retried request_id. The gateway keeps
+        # its last 128 successful ones and never caches a refusal.
+        self._record_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._navigation_waypoints: dict[str, dict[str, Any]] = {}
         self._navigation_active: dict[str, Any] | None = None
         self._navigation_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -220,6 +234,11 @@ class MockRobot:
         self._sensor_last_lidar = -1.0
         self._sensor_last_imu = -1.0
         self._sensor_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # play_sound: every clip URL the double was asked to play, and how long each "plays".
+        # A clip finishes the instant it is asked for -- there is no speaker to wait on.
+        self._sound_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self.sounds_played: list[str] = []
+        self.sound_duration_s = 1.0
 
     # --- outbound ---------------------------------------------------------------------------
 
@@ -227,7 +246,9 @@ class MockRobot:
         """ack -> camera_layout -> daemon_status, the gateway's order. A single-camera robot
         sends NO layout at all, which is why `cameras=False` is worth testing against."""
         frames = [self._ack()]
-        if self.cameras:
+        # No tiles, no layout: the gateway never announces an empty grid (the spec needs
+        # at least one tile).
+        if self.cameras and self.tiles:
             frames.append(self._layout())
             self._layout_sends = 1
         frames.append(self._daemon_status())
@@ -474,7 +495,7 @@ class MockRobot:
 
     def repeat_layout(self) -> str | None:
         """The gateway repeats the layout LAYOUT_REPEATS times, then stops."""
-        if not self.cameras or self._layout_sends >= LAYOUT_REPEATS:
+        if not self.cameras or not self.tiles or self._layout_sends >= LAYOUT_REPEATS:
             return None
         self._layout_sends += 1
         return self._emit(self._layout())
@@ -511,13 +532,20 @@ class MockRobot:
         return {"type": "camera_layout", "cols": cols, "rows": rows, "tiles": list(self.tiles)}
 
     def _daemon_status(self) -> dict[str, Any]:
+        intent = {} if self.arm_requested is None else {"arm_requested": self.arm_requested}
         if self.online:
-            return {"type": "daemon_status", "state": "online"}
+            frame: dict[str, Any] = {"type": "daemon_status", "state": "online", **intent}
+            if self.armed is not None:  # only once arming has been used, like a backend
+                frame["armed"] = self.armed  # without arming support omits it
+            return frame
+        # The gateway's code for motion switched off in its configuration (administrative,
+        # not a fault); older clients render detail for a reason they do not know.
         return {
             "type": "daemon_status",
             "state": "offline",
-            "reason": "unreachable",
+            "reason": "motion_disabled",
             "detail": "gateway: motion disabled (enable_motion: false)",
+            **intent,
         }
 
     def _emit(self, frame: dict[str, Any]) -> str:
@@ -674,10 +702,21 @@ class MockRobot:
                         replies.append(self._emit(frame))
             return replies
         if kind == "command":
-            if message.get("estop"):
+            name = message.get("name")
+            if message.get("estop") or name == "estop":
                 self.estopped = True
-            elif message.get("reset_latch"):
+            elif message.get("reset_latch") or name == "reset_latch":
                 self.estopped = False
+            elif message.get("arm") or name == "arm":
+                # The gateway answers an arm/disarm with daemon_status: the truthful armed
+                # state, never the button's. This double arms at once while online.
+                self.arm_requested = True
+                self.armed = self.online
+                return [self._emit(self._daemon_status())]
+            elif message.get("disarm") or name == "disarm":
+                self.arm_requested = False
+                self.armed = False
+                return [self._emit(self._daemon_status())]
             return []
         if kind == "link":
             mode = message.get("mode")
@@ -685,8 +724,19 @@ class MockRobot:
                 self.link_mode = mode
             return []
         if kind == "record":
+            if "record" not in self.capabilities:
+                # The gateway with no recorder answers rather than going silent.
+                unreachable: dict[str, Any] = {"type": "record_status", "ok": False,
+                                               "error": "recorder unreachable"}
+                if isinstance(message.get("request_id"), str) and message["request_id"]:
+                    unreachable["request_id"] = message["request_id"]
+                return [self._emit(unreachable)]
             return [self._emit(self._record(message))]
         if kind == "policy_stream":
+            # The A3 gateway ignores this verb and does not advertise it; only a robot that
+            # advertises policy_stream (an L2 bridge) answers.
+            if "policy_stream" not in self.capabilities:
+                return []
             return [self._emit(self._policy_stream(message))]
         if kind == "navigation":
             if "named_navigation" not in self.capabilities:
@@ -697,6 +747,17 @@ class MockRobot:
                 return []
             sensor_reply = self._sensor_stream(message)
             return [] if sensor_reply is None else [self._emit(sensor_reply)]
+        if kind == "play_sound":
+            if "play_sound" not in self.capabilities:
+                # The gateway answers "unavailable" when its sound player is down.
+                if not self._is_uuid(message.get("request_id")):
+                    return []
+                return [self._emit({"type": "sound_status",
+                                    "request_id": message["request_id"], "ok": False,
+                                    "error": "sound playback is unavailable",
+                                    "duration_s": 0.0})]
+            sound_reply = self._play_sound(message)
+            return [] if sound_reply is None else [self._emit(sound_reply)]
         return []  # video/call are bridge-intercepted; no audio device in a double
 
     def drain_events(self) -> list[str]:
@@ -1236,6 +1297,27 @@ class MockRobot:
         self._remember(self._sensor_cache, request_id, result)
         return result
 
+    def _play_sound(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Mirror nori_gateway protocol.py _handle_play_sound: a non-UUID id is dropped, a
+        retry replays the remembered reply, and a missing url is refused."""
+        request_id = message.get("request_id")
+        if not self._is_uuid(request_id):
+            return None
+        assert isinstance(request_id, str)
+        cached = self._sound_cache.get(request_id)
+        if cached is not None:
+            return dict(cached)
+        url = message.get("url")
+        if not isinstance(url, str) or not url:
+            result = {"type": "sound_status", "request_id": request_id, "ok": False,
+                      "error": "play_sound requires a url", "duration_s": 0.0}
+        else:
+            self.sounds_played.append(url)
+            result = {"type": "sound_status", "request_id": request_id, "ok": True,
+                      "error": "", "duration_s": float(self.sound_duration_s)}
+        self._remember(self._sound_cache, request_id, result)
+        return result
+
     def _mock_stamp(self) -> dict[str, int]:
         sec = int(self._elapsed)
         return {
@@ -1331,8 +1413,14 @@ class MockRobot:
         })
 
     def _record(self, message: dict[str, Any]) -> dict[str, Any]:
+        raw_id = message.get("request_id")
+        request_id = raw_id if isinstance(raw_id, str) else ""
+        correlated = bool(request_id)
+        if correlated and request_id in self._record_cache:
+            return dict(self._record_cache[request_id])
         action = message.get("action")
         error = ""
+        extra: dict[str, Any] = {}
         if action in ("session_start", "start"):
             self._session_open = True
             self._episodes_kept = 0
@@ -1343,13 +1431,40 @@ class MockRobot:
                 self._session_open = True
                 self._episode_counter += 1
                 self._open_episode = f"episode-{self._episode_counter:04d}"
+                self._open_episode_id = str(uuid.uuid4())
+                self._open_review = message.get("review_required") is True
+                self._task = str(message.get("task") or self._task)
+                extra["episode_id"] = self._open_episode_id
         elif action in ("episode_stop", "stop", "episode_discard"):
             if not self._open_episode:
                 error = "not recording"
             else:
+                extra["episode_id"] = self._open_episode_id
                 if action != "episode_discard":
-                    self._episodes_kept += 1
+                    if self._open_review:
+                        # Held for an explicit Keep or Reject; not kept until then.
+                        self._pending_reviews[self._open_episode_id] = self._task
+                    else:
+                        self._episodes_kept += 1
                 self._open_episode = ""
+                self._open_episode_id = ""
+                self._open_review = False
+        elif action in ("episode_keep", "episode_reject"):
+            episode_id = message.get("episode_id")
+            if not isinstance(episode_id, str) or episode_id not in self._pending_reviews:
+                error = "no take awaiting review with that episode_id"
+            else:
+                del self._pending_reviews[episode_id]
+                if action == "episode_keep":
+                    self._episodes_kept += 1
+                extra["episode_id"] = episode_id
+        elif action == "review_status":
+            extra["review_supported"] = True
+            extra["pending_reviews"] = [
+                {"episode_id": e, "task": t} for e, t in self._pending_reviews.items()
+            ]
+            if self._open_review:
+                extra["active_review_episode_id"] = self._open_episode_id
         elif action in ("session_end", "session_discard", "discard", "discard_last"):
             # All four just close the session, ok:true — gateway-verbatim. Episode-as-unit
             # means each finalized episode already shipped independently, so "discard" here
@@ -1367,9 +1482,20 @@ class MockRobot:
             "episode": self._open_episode or None,
             "free_gb": 42.0,
         }
+        frame.update(extra)
         if error:
             frame["error"] = error
+        if correlated:
+            frame["request_id"] = request_id
+            if not error:
+                self._remember_record(request_id, frame)
         return frame
+
+    def _remember_record(self, request_id: str, reply: dict[str, Any]) -> None:
+        self._record_cache[request_id] = dict(reply)
+        self._record_cache.move_to_end(request_id)
+        while len(self._record_cache) > 128:
+            self._record_cache.popitem(last=False)
 
 
 __all__ = [

@@ -84,7 +84,7 @@ def test_link_mode_is_recorded():
     robot = MockRobot()
     robot.handle(protocol.link("lan"))
     assert robot.link_mode == "lan"
-    robot.handle(protocol.link("bogus"))
+    robot.handle({"type": "link", "mode": "bogus"})  # raw: the builder refuses it
     assert robot.link_mode == "lan"  # unknown values ignored, not adopted
 
 
