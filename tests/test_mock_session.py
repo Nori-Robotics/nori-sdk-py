@@ -99,7 +99,8 @@ async def test_the_awkward_robots_are_reachable_through_the_helper():
     async with mock_session(MockRobot(online=False)) as robot:
         await robot.wait_ready()
         assert robot.daemon_status is not None and not robot.daemon_status.online
-        assert robot.daemon_status.reason == "unreachable"
+        # The gateway's reason when motion is switched off in its configuration.
+        assert robot.daemon_status.reason == "motion_disabled"
 
     async with mock_session(MockRobot(descriptor=None)) as robot:
         info = await robot.wait_ready()

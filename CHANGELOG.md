@@ -42,7 +42,53 @@ and follows the robot where client code most easily goes wrong: a start is ackno
 `starting` or `preparing`, a redirect sent too early is refused, a start that cannot be
 carried out is recorded as `failed`, and refusals use the robot's wording.
 
+**Playing a sound-library clip.** Gated on the robot advertising `play_sound`. Matches the
+TypeScript SDK's `playSound()` (1.3.0).
+
+- `play_sound(url, sound_id="", gain=1.0)` plays one clip on the robot speaker from the
+  backend's presigned link (`GET /sounds/{id}/url`). It returns a `SoundStatus` (`ok`,
+  `error`, `duration_s`) when the clip finishes, not when it starts; the default timeout is
+  40 s. A newer `play_sound` preempts the clip, which then returns `ok=False`,
+  `error="preempted"`. Retries reuse the request id, so a clip never plays twice.
+- The mock robot advertises `play_sound`, records `sounds_played` and "plays" each clip for
+  `sound_duration_s`.
+
+**Conformance with the spec and the A3 gateway.** A review against nori-protocol and the
+gateway (2026-12-14) found requests the robot would refuse and replies whose fields were
+dropped.
+
+- `record_confirmed(action, ..., episode_id=, review_required=, stereo=)`: a correlated
+  recording verb, sent with a request id, resent with the same id until answered, and
+  completed only by the reply that echoes it. The A3 review flow (`episode_keep` /
+  `episode_reject`) needs it; they used to be impossible to send correctly.
+  It resends only once this connection has seen the robot echo a request id (the gateway
+  dedupes by id); until then it sends once. On a robot that never echoes (L2, older A3) the
+  first call fails after the verb has run once, and later calls are refused: use `record()`.
+- `RecordState` gains `request_id`, `episode_id`, `review_supported`,
+  `active_review_episode_id`, `pending_reviews` (`PendingReview`), `episode_removed`,
+  `stereo`, `session`, `dropped_frames_est` and `queue_drops`.
+- `Telemetry` gains `battery_percent`, `errors`, `link_stats`, `throttle_flags`,
+  `robot_mic_live`, `robot_local_mic_muted` and `raw`. `Alert` gains `hottest_c`;
+  `DaemonStatus` gains `arm_requested`, `activation`, `activation_detail`, `estop`,
+  `estop_detail`; `Perception` gains `source`.
+- The mock robot reports arming on `daemon_status`, supports the review verbs and
+  correlated record replies, answers `play_sound` / `record` like the gateway when the
+  capability is off, ignores `policy_stream` unless advertised, never sends an empty camera
+  layout, and uses the gateway's `motion_disabled` reason.
+- New tests hold the SDK to the spec in both directions (`test_spec_coverage.py`) and
+  validate every frame the mock emits (`test_mock_frames_validate.py`).
+
 **Behaviour changes**
+
+- Frame builders raise `ValueError` for input the robot would refuse, instead of sending it:
+  `play_sound` gain outside 0-1 or a non-https link; video bitrate <= 0, an unknown video
+  quality or link mode; `call()` with neither state nor mic_muted; an unknown
+  `policy_stream` action or dest; record tags or notes over the spec's limits; waypoint names
+  outside 1-100 characters; `episode_keep` / `episode_reject` without an episode_id.
+- `policy_stream()` raises `TeleopError` at once on a robot that does not advertise
+  `policy_stream` (every A3), instead of waiting out its timeout.
+- `record()` refuses `episode_keep` / `episode_reject` (use `record_confirmed`), and a
+  `record_status` echoing another client's request id no longer completes `record()`.
 
 - A start from the session that owns a running trip now replaces it. The old goal ends
   `canceled` with `error == "replaced by a new goal"`. It used to be refused with

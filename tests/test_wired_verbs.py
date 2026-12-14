@@ -17,8 +17,15 @@ from nori_sdk.teleop import ACTION_HISTORY, TeleopError
 # --- policy stream ---------------------------------------------------------------------
 
 
+def streamer(**kwargs) -> MockRobot:
+    """A robot that serves policy_stream: L2 bridges advertise it, the A3 gateway does not."""
+    bot = MockRobot(**kwargs)
+    bot.capabilities.append("policy_stream")
+    return bot
+
+
 async def test_policy_stream_start_status_stop_round_trips():
-    async with mock_session() as robot:
+    async with mock_session(streamer()) as robot:
         await robot.wait_ready()
 
         started = await robot.policy_stream("start", dest="laptop")
@@ -33,7 +40,7 @@ async def test_policy_stream_start_status_stop_round_trips():
 
 
 async def test_the_cached_status_matches_the_last_reply():
-    async with mock_session() as robot:
+    async with mock_session(streamer()) as robot:
         await robot.wait_ready()
         assert robot.policy_stream_status is None, "nothing polled yet is not 'not streaming'"
         reply = await robot.policy_stream("start", dest="laptop")
@@ -44,7 +51,7 @@ async def test_a_stream_that_dies_is_only_visible_by_POLLING():
     """The liveness rule, pinned. The robot's streamer is request/reply — it cannot push, and
     its end-of-run result is discarded. A client that waits for a failure frame waits forever;
     the only way to notice is to ask."""
-    bot = MockRobot()
+    bot = streamer()
     async with mock_session(bot) as robot:
         await robot.wait_ready()
         assert (await robot.policy_stream("start", dest="laptop")).streaming
@@ -63,27 +70,46 @@ async def test_a_stream_that_dies_is_only_visible_by_POLLING():
         assert (await robot.policy_stream("status")).streaming is False
 
 
-async def test_an_unknown_verb_is_returned_as_state_not_raised():
+async def test_a_refusal_is_returned_as_state_not_raised():
     """Unlike record(), ok:false here is ordinary — a stream that is not running answers
     ok:false to "status" routinely, so raising would make normal polling throw."""
+    bot = streamer()
+    bot._policy_stream = lambda message: {  # type: ignore[method-assign]
+        "type": "policy_stream_status", "ok": False, "error": "sink unreachable"}
+    async with mock_session(bot) as robot:
+        await robot.wait_ready()
+        reply = await robot.policy_stream("start", dest="laptop")
+        assert reply.ok is False and reply.error == "sink unreachable"
+
+
+async def test_an_unknown_verb_never_reaches_the_wire():
+    async with mock_session(streamer()) as robot:
+        await robot.wait_ready()
+        with pytest.raises(ValueError, match="start, stop or status"):
+            await robot.policy_stream("teleport")
+
+
+async def test_a_robot_without_the_capability_is_refused_at_once():
+    """The A3 gateway ignores policy_stream and does not advertise it: fail now, not after
+    the timeout."""
     async with mock_session() as robot:
         await robot.wait_ready()
-        reply = await robot.policy_stream("teleport")
-        assert reply.ok is False and reply.error
+        with pytest.raises(TeleopError, match="policy_stream capability"):
+            await robot.policy_stream("status")
 
 
 async def test_policy_stream_works_while_MOTION_is_offline():
     """The streamer is served by the bridge in FRONT of the motion daemon, so it runs fine on
     a robot whose arms are disabled. My first cut gated this on daemon_status and strict mode
     would then have refused a valid operation — worse than having no gate."""
-    async with mock_session(MockRobot(online=False), strict=True) as robot:
+    async with mock_session(streamer(online=False), strict=True) as robot:
         await robot.wait_ready()
         assert robot.daemon_status is not None and not robot.daemon_status.online
         assert (await robot.policy_stream("start", dest="laptop")).streaming
 
 
 async def test_policy_stream_times_out_rather_than_hanging_forever():
-    async with mock_session() as robot:
+    async with mock_session(streamer()) as robot:
         await robot.wait_ready()
         # A robot that never answers: drop the reply on the floor.
         robot._policy_waiters.clear()
